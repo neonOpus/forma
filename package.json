@@ -1,0 +1,43 @@
+{
+  "name": "forma-cad",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Forma — Bidirectional Code + Direct-Manipulation 3D B-Rep CAD Studio",
+  "bin": {
+    "forma": "./dist-cli/forma.mjs",
+    "forma-mcp": "./dist-cli/forma-mcp.mjs"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:cli": "node scripts/build-cli.mjs",
+    "cli": "node dist-cli/forma.mjs",
+    "mcp": "node dist-cli/forma-mcp.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.7.1",
+    "@codemirror/language": "^6.10.6",
+    "@codemirror/state": "^6.4.1",
+    "@codemirror/view": "^6.35.0",
+    "@lezer/highlight": "^1.2.1",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "replicad": "^0.20.1",
+    "replicad-opencascadejs": "^0.20.1",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.170.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3",
+    "vitest": "^2.1.8"
+  }
+}

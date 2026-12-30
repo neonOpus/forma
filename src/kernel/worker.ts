@@ -1,0 +1,135 @@
+/// <reference types="vite/client" />
+import opencascade from 'replicad-opencascadejs/src/replicad_single.js';
+import opencascadeWasm from 'replicad-opencascadejs/src/replicad_single.wasm?url';
+import { setOC } from 'replicad';
+import type { OpenCascadeInstance } from 'replicad-opencascadejs';
+import { evaluateProgram, exportPartsToBytes } from './evaluator';
+import type { BuildResult, ExportResult, WorkerRequest, WorkerResponse } from './types';
+
+type OCInitFn = (options?: {
+  locateFile?: (path: string) => string;
+}) => Promise<OpenCascadeInstance>;
+
+const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
+
+let initPromise: Promise<{ kernelName: string; initMs: number }> | null = null;
+
+function post(msg: WorkerResponse, transfer?: Transferable[]): void {
+  if (transfer && transfer.length > 0) {
+    ctx.postMessage(msg, transfer);
+  } else {
+    ctx.postMessage(msg);
+  }
+}
+
+async function ensureInitialized(): Promise<{ kernelName: string; initMs: number }> {
+  if (!initPromise) {
+    initPromise = (async () => {
+      const start = performance.now();
+      post({ type: 'status', message: 'Loading OpenCASCADE WASM kernel...' });
+      const initOC = opencascade as unknown as OCInitFn;
+      const OC = await initOC({
+        locateFile: () => opencascadeWasm,
+      });
+      setOC(OC);
+      const initMs = Math.round(performance.now() - start);
+      return { kernelName: 'OpenCASCADE (WASM)', initMs };
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+  const req = event.data;
+
+  try {
+    if (req.type === 'init') {
+      const info = await ensureInitialized();
+      post({ type: 'ready', kernelName: info.kernelName, initMs: info.initMs });
+      return;
+    }
+
+    if (req.type === 'build') {
+      await ensureInitialized();
+      const evaluated = evaluateProgram(req.source, {
+        importedAssets: req.importedAssets,
+      });
+
+      // Free raw B-Rep shapes now that tessellation is complete
+      for (const rp of evaluated.rawParts) {
+        try {
+          rp.shape.delete();
+        } catch {
+          // ignore
+        }
+      }
+
+      const result: BuildResult = {
+        requestId: req.requestId,
+        parts: evaluated.parts,
+        diagnostics: evaluated.diagnostics,
+        stats: evaluated.stats,
+      };
+
+      const transfer: Transferable[] = [];
+      for (const part of result.parts) {
+        transfer.push(
+          part.positions.buffer,
+          part.normals.buffer,
+          part.indices.buffer,
+          part.triangleFaceIds.buffer
+        );
+      }
+
+      post({ type: 'buildResult', result }, transfer);
+      return;
+    }
+
+    if (req.type === 'export') {
+      await ensureInitialized();
+      const evaluated = evaluateProgram(req.source, {
+        importedAssets: req.importedAssets,
+      });
+      try {
+        const exported = await exportPartsToBytes(
+          evaluated.rawParts,
+          req.format,
+          req.partName
+        );
+        const result: ExportResult = {
+          requestId: req.requestId,
+          format: req.format,
+          filename: exported.filename,
+          data: exported.data,
+        };
+        post({ type: 'exportResult', result }, [exported.data.buffer]);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const result: ExportResult = {
+          requestId: req.requestId,
+          format: req.format,
+          filename: '',
+          data: new Uint8Array(0),
+          error: message,
+        };
+        post({ type: 'exportResult', result });
+      } finally {
+        for (const rp of evaluated.rawParts) {
+          try {
+            rp.shape.delete();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return;
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const requestId = 'requestId' in req ? req.requestId : undefined;
+    post({ type: 'error', message, requestId });
+  }
+};
