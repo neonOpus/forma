@@ -89,6 +89,21 @@ export function parseForma(source: string): ParseResult {
     while (peek().type !== 'EOF') {
       const beforePos = pos;
       try {
+        // Gracefully consume top-level `import "..." [as ident]` directives without syntax errors
+        if (
+          peek().type === 'IDENT' &&
+          peek().value === 'import' &&
+          peek(1).type === 'STRING'
+        ) {
+          advance(); // 'import'
+          advance(); // specifier string
+          if (peek().type === 'IDENT' && peek().value === 'as') {
+            advance(); // 'as'
+            expect('IDENT', 'Expected alias identifier after "as" in import statement');
+          }
+          skipNewlines();
+          continue;
+        }
         const stmt = parseStatement();
         if (stmt) statements.push(stmt);
       } catch (err) {
@@ -433,14 +448,18 @@ export function parseForma(source: string): ParseResult {
       };
     }
 
-    // Parenthesized expression
+    // Parenthesized expression (expand span to include enclosing parentheses)
     if (t.type === 'LPAREN') {
-      advance();
+      const lp = advance();
       skipNewlines();
       const inner = parseExpr();
       skipNewlines();
-      expect('RPAREN', 'Expected ")"');
-      return inner;
+      const rp = expect('RPAREN', 'Expected ")"');
+      const endSpan = rp.type === 'RPAREN' ? rp.span : inner.span;
+      return {
+        ...inner,
+        span: mergeSpan(lp.span, endSpan),
+      };
     }
 
     // Array literal
@@ -470,9 +489,21 @@ export function parseForma(source: string): ParseResult {
         skipNewlines();
         advance(); // else
         skipNewlines();
-        const alt = parseBlockStatements();
-        alternate = alt.stmts;
-        endSpan = alt.endSpan;
+        if (peek().type === 'KEYWORD' && peek().value === 'if') {
+          const nestedIf = parsePrimary();
+          alternate = [
+            {
+              type: 'ExprStmt',
+              expr: nestedIf,
+              span: nestedIf.span,
+            },
+          ];
+          endSpan = nestedIf.span;
+        } else {
+          const alt = parseBlockStatements();
+          alternate = alt.stmts;
+          endSpan = alt.endSpan;
+        }
       }
       return {
         type: 'IfExpr',

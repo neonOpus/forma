@@ -180,13 +180,25 @@ interface CachedMeshEntry {
 
 function cloneTessellatedPart(
   cached: TessellatedPart,
-  meta: { id: string; name: string; color: string; opacity: number; span?: Span }
+  meta: {
+    id: string;
+    name: string;
+    color: string;
+    opacity: number;
+    material?: string;
+    contentHash?: string;
+    span?: Span;
+  }
 ): TessellatedPart {
+  const material = meta.material !== undefined ? meta.material : cached.material;
+  const contentHash = meta.contentHash !== undefined ? meta.contentHash : cached.contentHash;
   return {
     id: meta.id,
     name: meta.name,
     color: meta.color,
     opacity: meta.opacity,
+    ...(material !== undefined ? { material } : {}),
+    ...(contentHash !== undefined ? { contentHash } : {}),
     positions: new Float32Array(cached.positions),
     normals: new Float32Array(cached.normals),
     indices: new Uint32Array(cached.indices),
@@ -219,8 +231,8 @@ export class FormaBuildCache {
   private readonly maxMeshes: number;
 
   constructor(options?: { maxSolids?: number; maxMeshes?: number }) {
-    this.maxSolids = Math.max(8, options?.maxSolids ?? 128);
-    this.maxMeshes = Math.max(8, options?.maxMeshes ?? 64);
+    this.maxSolids = Math.max(8, options?.maxSolids ?? 1024);
+    this.maxMeshes = Math.max(8, options?.maxMeshes ?? 512);
   }
 
   get solidCount(): number {
@@ -233,6 +245,10 @@ export class FormaBuildCache {
 
   hasSolid(key: string): boolean {
     return this.solids.has(key);
+  }
+
+  hasMesh(key: string): boolean {
+    return this.meshes.has(key);
   }
 
   /**
@@ -305,12 +321,32 @@ export class FormaBuildCache {
   }
 
   /**
+   * Peek a cached tessellated mesh by read-only reference without cloning buffers.
+   * Used by pure-JS rigid-transform fast paths that immediately produce freshly allocated output arrays.
+   */
+  peekMesh(key: string): TessellatedPart | undefined {
+    const entry = this.meshes.get(key);
+    if (!entry) return undefined;
+    this.meshes.delete(key);
+    this.meshes.set(key, entry);
+    return entry.part;
+  }
+
+  /**
    * Retrieve a cached tessellated mesh with fresh ArrayBuffer copies
    * (safe to transfer across Web Worker postMessage boundaries).
    */
   getMesh(
     key: string,
-    meta: { id: string; name: string; color: string; opacity: number; span?: Span }
+    meta: {
+      id: string;
+      name: string;
+      color: string;
+      opacity: number;
+      material?: string;
+      contentHash?: string;
+      span?: Span;
+    }
   ): TessellatedPart | undefined {
     const entry = this.meshes.get(key);
     if (!entry) return undefined;
@@ -334,6 +370,8 @@ export class FormaBuildCache {
       name: part.name,
       color: part.color,
       opacity: part.opacity,
+      material: part.material,
+      contentHash: part.contentHash,
     });
     this.meshes.set(key, { part: stored });
 

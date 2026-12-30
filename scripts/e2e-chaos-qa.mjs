@@ -487,7 +487,7 @@ async function waitForInitialOcctReady(cdp, timeoutMs) {
     const buildMs = parseOcctBuildMs(info.statusText);
     if (
       buildMs !== null &&
-      buildMs > 0 &&
+      buildMs >= 0 &&
       !info.statusClass.includes('forma-status-pill--building') &&
       !info.statusText.includes('Building') &&
       !info.statusText.includes('Loading')

@@ -5,6 +5,7 @@ import {
   RangeSetBuilder,
   StateEffect,
   StateField,
+  Transaction,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -58,6 +59,8 @@ const KEYWORDS = new Set([
   'for',
   'in',
   'return',
+  'import',
+  'as',
 ]);
 
 const BOOLEANS = new Set(['true', 'false']);
@@ -547,7 +550,10 @@ export const FormaEditor: React.FC<FormaEditorProps> = ({
 
     view.dispatch({
       changes: diff,
-      annotations: externalSyncAnnotation.of(true),
+      annotations: [
+        externalSyncAnnotation.of(true),
+        Transaction.addToHistory.of(false),
+      ],
     });
 
     // Restore scroll coordinates in case a line wrap shifted slightly

@@ -634,6 +634,16 @@ export function analyzeDfm(
   let thinCriticalCount = 0;
   let aspectRatioWarningCount = 0;
 
+  // For multi-part assemblies without an explicit buildPlateZ, use the global assembly
+  // floor (min Z across all parts) so elevated/floating upper parts aren't falsely treated
+  // as resting on the build plate.
+  const effectiveBuildPlateZ =
+    typeof options.buildPlateZ === 'number' && Number.isFinite(options.buildPlateZ)
+      ? options.buildPlateZ
+      : parts.length > 1 && Number.isFinite(assemblyBbox.min[2])
+        ? assemblyBbox.min[2]
+        : undefined;
+
   for (const part of parts) {
     const partMaterial = resolveMaterialSpec(part.material) ?? material;
     const props = computeMeshMassProperties(part);
@@ -642,7 +652,7 @@ export function analyzeDfm(
     const massGrams = volumeCm3 * partMaterial.densityGCm3;
     const estimatedCostUsd = massGrams * partMaterial.costUsdPerGram;
 
-    const partOverhangs = analyzeOverhangs(part, maxOverhangDeg, options.buildPlateZ);
+    const partOverhangs = analyzeOverhangs(part, maxOverhangDeg, effectiveBuildPlateZ);
     const overhangAreaMm2 = partOverhangs.reduce((sum, issue) => sum + issue.areaMm2, 0);
     allOverhangs.push(...partOverhangs);
 
@@ -848,19 +858,22 @@ export function analyzeDfm(
   };
 }
 
+export type ExplodeMode = 'radial' | 'z' | 'x' | 'y';
+
 /**
  * Computes smooth per-part explosion translation offsets `[dx, dy, dz]` in mm for
  * multi-part assemblies, scaled by `factor` in `[0, 1]`.
  *
  * - Returns `[0, 0, 0]` for single-part models or when `factor === 0`.
- * - Separates spatially offset parts smoothly along their radial/Z vector from the
- *   assembly centroid.
- * - Cleanly separates coincident/concentric parts along the Z axis so nested assemblies
- *   never stay overlapped.
+ * - In `'radial'` mode (default), separates spatially offset parts smoothly along their
+ *   radial vector from the assembly centroid, and separates concentric parts along Z.
+ * - In `'z'`, `'x'`, or `'y'` mode, separates parts cleanly along that engineering axis
+ *   ordered by centroid rank.
  */
 export function computeExplodedOffsets(
   parts: TessellatedPart[],
   factor: number,
+  mode: ExplodeMode = 'radial',
 ): Record<string, [number, number, number]> {
   const result: Record<string, [number, number, number]> = {};
   if (parts.length === 0) return result;
@@ -874,6 +887,36 @@ export function computeExplodedOffsets(
   }
 
   const centroids: [number, number, number][] = parts.map((p) => getBboxCenter(p.bbox));
+  const asmBbox = computeAssemblyBbox(parts);
+  const asmDiag = Math.max(
+    20,
+    Math.hypot(asmBbox.size[0], asmBbox.size[1], asmBbox.size[2]),
+  );
+
+  // Axis-aligned engineering explode modes ('x' | 'y' | 'z') ordered by centroid rank
+  if (mode === 'x' || mode === 'y' || mode === 'z') {
+    const axisIdx = mode === 'x' ? 0 : mode === 'y' ? 1 : 2;
+    const order = parts.map((_, idx) => idx);
+    order.sort((a, b) => {
+      const diff = centroids[a][axisIdx] - centroids[b][axisIdx];
+      return Math.abs(diff) > 1e-6 ? diff : a - b;
+    });
+
+    const centerRank = (parts.length - 1) * 0.5;
+    const axisSpan = Math.max(asmBbox.size[axisIdx], asmDiag * 0.35);
+    const step = Math.max(asmDiag * 0.28, (axisSpan / parts.length) * 1.15);
+
+    for (let rank = 0; rank < order.length; rank++) {
+      const idx = order[rank];
+      const part = parts[idx];
+      const offset = cleanZero((rank - centerRank) * step * t);
+      if (axisIdx === 0) result[part.id] = [offset, 0, 0];
+      else if (axisIdx === 1) result[part.id] = [0, offset, 0];
+      else result[part.id] = [0, 0, offset];
+    }
+    return result;
+  }
+
   let asmCx = 0;
   let asmCy = 0;
   let asmCz = 0;
@@ -885,12 +928,6 @@ export function computeExplodedOffsets(
   asmCx /= parts.length;
   asmCy /= parts.length;
   asmCz /= parts.length;
-
-  const asmBbox = computeAssemblyBbox(parts);
-  const asmDiag = Math.max(
-    20,
-    Math.hypot(asmBbox.size[0], asmBbox.size[1], asmBbox.size[2]),
-  );
 
   // Identify parts whose centroid coincides with the assembly centroid
   const coincidentIndices: number[] = [];

@@ -179,17 +179,7 @@ export function appendPrimitivePart(
   exprCode: string
 ): string {
   const { program } = parseForma(source);
-  const existingNames = new Set(
-    program.statements
-      .filter((s): s is PartDecl => s.type === 'PartDecl' || s.type === 'LetDecl')
-      .map((s) => s.name)
-  );
-
-  let name = baseName;
-  let n = 2;
-  while (existingNames.has(name)) {
-    name = `${baseName}_${n++}`;
-  }
+  const name = makeUniquePartName(program, baseName, listSuppressedParts(source));
 
   const trimmed = source.trimEnd();
   const sep = trimmed.length > 0 ? '\n\n' : '';
@@ -325,6 +315,131 @@ function findNamedPartOrLet(program: Program, partName: string): PartDecl | LetD
   return exactLet ?? null;
 }
 
+type Mat3 = [
+  [number, number, number],
+  [number, number, number],
+  [number, number, number],
+];
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+const PIVOT_ORIGIN_EPS = 0.05;
+
+/**
+ * Build the exact 3x3 rotation matrix applied by Forma's `rotate(x: rxDeg, y: ryDeg, z: rzDeg)`:
+ * Rx(rx) first, then Ry(ry), then Rz(rz), i.e. `R = Rz(rz) * Ry(ry) * Rx(rx)`.
+ */
+function buildFormaRotationMatrix(rxDeg: number, ryDeg: number, rzDeg: number): Mat3 {
+  const ax = rxDeg * DEG2RAD;
+  const ay = ryDeg * DEG2RAD;
+  const az = rzDeg * DEG2RAD;
+
+  const cx = Math.cos(ax);
+  const sx = Math.sin(ax);
+  const cy = Math.cos(ay);
+  const sy = Math.sin(ay);
+  const cz = Math.cos(az);
+  const sz = Math.sin(az);
+
+  return [
+    [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+    [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+    [-sy, cy * sx, cy * cx],
+  ];
+}
+
+function mat3Mul(a: Mat3, b: Mat3): Mat3 {
+  return [
+    [
+      a[0][0] * b[0][0] + a[0][1] * b[1][0] + a[0][2] * b[2][0],
+      a[0][0] * b[0][1] + a[0][1] * b[1][1] + a[0][2] * b[2][1],
+      a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2] * b[2][2],
+    ],
+    [
+      a[1][0] * b[0][0] + a[1][1] * b[1][0] + a[1][2] * b[2][0],
+      a[1][0] * b[0][1] + a[1][1] * b[1][1] + a[1][2] * b[2][1],
+      a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2] * b[2][2],
+    ],
+    [
+      a[2][0] * b[0][0] + a[2][1] * b[1][0] + a[2][2] * b[2][0],
+      a[2][0] * b[0][1] + a[2][1] * b[1][1] + a[2][2] * b[2][1],
+      a[2][0] * b[0][2] + a[2][1] * b[1][2] + a[2][2] * b[2][2],
+    ],
+  ];
+}
+
+/**
+ * Decompose an SO(3) rotation matrix into Forma extrinsic XYZ Euler degrees
+ * matching `R = Rz(rz) * Ry(ry) * Rx(rx)`.
+ */
+function decomposeFormaEulerDeg(m: Mat3): [number, number, number] {
+  const sinY = Math.max(-1, Math.min(1, -m[2][0]));
+  const ry = Math.asin(sinY);
+  const cosY = Math.cos(ry);
+
+  let rx: number;
+  let rz: number;
+
+  if (Math.abs(cosY) > 1e-6) {
+    rx = Math.atan2(m[2][1], m[2][2]);
+    rz = Math.atan2(m[1][0], m[0][0]);
+  } else if (sinY > 0) {
+    rz = 0;
+    rx = Math.atan2(m[0][1], m[1][1]);
+  } else {
+    rz = 0;
+    rx = Math.atan2(-m[0][1], m[1][1]);
+  }
+
+  let rxDeg = cleanDeg(rx * RAD2DEG);
+  let ryDeg = cleanDeg(ry * RAD2DEG);
+  let rzDeg = cleanDeg(rz * RAD2DEG);
+
+  // Canonicalize Rz(±180) * Rx(±180) === Ry(180) into a clean single-axis rotation
+  if (
+    Math.abs(Math.abs(rxDeg) - 180) < 1e-4 &&
+    ryDeg === 0 &&
+    Math.abs(Math.abs(rzDeg) - 180) < 1e-4
+  ) {
+    rxDeg = 0;
+    ryDeg = 180;
+    rzDeg = 0;
+  }
+
+  return [rxDeg, ryDeg, rzDeg];
+}
+
+function normalizePivot(
+  pivot?: [number, number, number]
+): [number, number, number] | undefined {
+  if (!pivot) return undefined;
+  const px = cleanMm(pivot[0]);
+  const py = cleanMm(pivot[1]);
+  const pz = cleanMm(pivot[2]);
+  if (Math.hypot(px, py, pz) <= PIVOT_ORIGIN_EPS) {
+    return undefined;
+  }
+  return [px, py, pz];
+}
+
+function samePivot(
+  a?: [number, number, number],
+  b?: [number, number, number]
+): boolean {
+  const pa = a ?? [0, 0, 0];
+  const pb = b ?? [0, 0, 0];
+  return Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]) <= PIVOT_ORIGIN_EPS;
+}
+
+function evalStaticVec3(expr: Expr): [number, number, number] | null {
+  if (expr.type !== 'ArrayExpr' || expr.elements.length !== 3) return null;
+  const x = evalStaticNumber(expr.elements[0]);
+  const y = evalStaticNumber(expr.elements[1]);
+  const z = evalStaticNumber(expr.elements[2]);
+  if (x === null || y === null || z === null) return null;
+  return [x, y, z];
+}
+
 function cleanDeg(value: number): number {
   if (!Number.isFinite(value)) return 0;
   // Normalize cleanly into (-180, 180]
@@ -337,7 +452,12 @@ function cleanDeg(value: number): number {
   return rounded === 0 ? 0 : rounded;
 }
 
-function formatRotateCall(x: number, y: number, z: number): string | null {
+function formatRotateCall(
+  x: number,
+  y: number,
+  z: number,
+  pivot?: [number, number, number]
+): string | null {
   const rx = cleanDeg(x);
   const ry = cleanDeg(y);
   const rz = cleanDeg(z);
@@ -346,6 +466,11 @@ function formatRotateCall(x: number, y: number, z: number): string | null {
   if (ry !== 0) parts.push(`y: ${ry}deg`);
   if (rz !== 0) parts.push(`z: ${rz}deg`);
   if (parts.length === 0) return null;
+
+  const cleanPivot = normalizePivot(pivot);
+  if (cleanPivot) {
+    parts.push(`origin: [${cleanPivot[0]}mm, ${cleanPivot[1]}mm, ${cleanPivot[2]}mm]`);
+  }
   return `rotate(${parts.join(', ')})`;
 }
 
@@ -359,17 +484,36 @@ function extractStaticAxisName(expr: Expr): 'X' | 'Y' | 'Z' | null {
   return null;
 }
 
-function extractStaticRotateArgs(call: CallExpr): [number, number, number] | null {
-  if (call.args.length === 0) return [0, 0, 0];
+interface StaticRotateArgs {
+  angles: [number, number, number];
+  origin?: [number, number, number];
+}
 
-  const hasAngleArg = call.args.some((a) => a.name === 'angle' || a.name === 'a');
-  const hasAxisArg = call.args.some((a) => a.name === 'axis');
+function extractStaticRotateArgs(call: CallExpr): StaticRotateArgs | null {
+  if (call.args.length === 0) return { angles: [0, 0, 0] };
+
+  let origin: [number, number, number] | undefined;
+  const nonOriginArgs = [];
+  for (const arg of call.args) {
+    if (arg.name === 'origin' || arg.name === 'at') {
+      const vec = evalStaticVec3(arg.value);
+      if (!vec) return null;
+      origin = normalizePivot(vec);
+    } else {
+      nonOriginArgs.push(arg);
+    }
+  }
+
+  if (nonOriginArgs.length === 0) return { angles: [0, 0, 0], origin };
+
+  const hasAngleArg = nonOriginArgs.some((a) => a.name === 'angle' || a.name === 'a');
+  const hasAxisArg = nonOriginArgs.some((a) => a.name === 'axis');
   if (hasAngleArg || hasAxisArg) {
     let angle = 0;
     let axis: 'X' | 'Y' | 'Z' = 'Z';
     let posIndex = 0;
 
-    for (const arg of call.args) {
+    for (const arg of nonOriginArgs) {
       if (arg.name === 'angle' || arg.name === 'a') {
         const val = evalStaticNumber(arg.value);
         if (val === null) return null;
@@ -392,17 +536,17 @@ function extractStaticRotateArgs(call: CallExpr): [number, number, number] | nul
       }
     }
 
-    if (axis === 'X') return [angle, 0, 0];
-    if (axis === 'Y') return [0, angle, 0];
-    return [0, 0, angle];
+    if (axis === 'X') return { angles: [angle, 0, 0], origin };
+    if (axis === 'Y') return { angles: [0, angle, 0], origin };
+    return { angles: [0, 0, angle], origin };
   }
 
-  const hasNamed = call.args.some((a) => a.name !== undefined);
-  if (!hasNamed && call.args.length === 1) {
+  const hasNamed = nonOriginArgs.some((a) => a.name !== undefined);
+  if (!hasNamed && nonOriginArgs.length === 1) {
     // Single positional angle rotates around Z axis (matches kernel opRotate)
-    const val = evalStaticNumber(call.args[0].value);
+    const val = evalStaticNumber(nonOriginArgs[0].value);
     if (val === null) return null;
-    return [0, 0, val];
+    return { angles: [0, 0, val], origin };
   }
 
   let x = 0;
@@ -410,7 +554,7 @@ function extractStaticRotateArgs(call: CallExpr): [number, number, number] | nul
   let z = 0;
   let posIndex = 0;
 
-  for (const arg of call.args) {
+  for (const arg of nonOriginArgs) {
     const val = evalStaticNumber(arg.value);
     if (val === null) return null;
 
@@ -428,7 +572,7 @@ function extractStaticRotateArgs(call: CallExpr): [number, number, number] | nul
     }
   }
 
-  return [x, y, z];
+  return { angles: [x, y, z], origin };
 }
 
 interface SourceLine {
@@ -581,7 +725,11 @@ export function insertSketchResult(
     }
   }
 
-  const name = makeUniquePartName(program, partBaseName || 'sketch');
+  const name = makeUniquePartName(
+    program,
+    partBaseName || 'sketch',
+    listSuppressedParts(source)
+  );
   const trimmed = source.trimEnd();
   const sep = trimmed.length > 0 ? '\n\n' : '';
   const decl = `part ${name} = ${cleanExpr}`;
@@ -674,56 +822,81 @@ export function mirrorPart(
 }
 
 /**
- * Apply an incremental `(rxDeg, ryDeg, rzDeg)` rotation delta (in degrees) onto a target part.
- * If the target part already ends in a static `|> rotate(...)` pipe, accumulates
- * `(old + delta)` cleanly in-place (removing the pipe if all axes sum to `0deg` mod 360);
- * otherwise appends a clean `|> rotate(...)` pipe.
+ * Apply an incremental `(rxDeg, ryDeg, rzDeg)` rotation delta (in degrees) onto a target part,
+ * optionally pivoting around `pivot = [px, py, pz]` (mm).
+ * If the target part already ends in a static `|> rotate(...)` pipe sharing the same pivot,
+ * composes the exact 3D rotation matrices `R_new = R_delta * R_old` (under Forma's extrinsic
+ * `Rz * Ry * Rx` convention) and updates the pipe in-place (removing it if `R_new === I`).
  */
 export function applyRotateDelta(
   source: string,
   partName: string,
   rxDeg: number,
   ryDeg: number,
-  rzDeg: number
+  rzDeg: number,
+  pivot?: [number, number, number]
 ): { code: string; insertedSpan: Span } {
   const { program } = parseForma(source);
   const target = findTargetStatement(program, partName);
   const expr = target ? getStatementExpr(target) : null;
 
+  const cleanDx = cleanDeg(rxDeg);
+  const cleanDy = cleanDeg(ryDeg);
+  const cleanDz = cleanDeg(rzDeg);
+  if (cleanDx === 0 && cleanDy === 0 && cleanDz === 0) {
+    const pos = expr ? expr.span.end : source.length;
+    const { line, col } = offsetToLineCol(source, pos);
+    return {
+      code: source,
+      insertedSpan: { start: pos, end: pos, line, col },
+    };
+  }
+
+  const requestedPivot = normalizePivot(pivot);
+
   if (expr && expr.type === 'PipeExpr' && expr.right.callee === 'rotate') {
     const existing = extractStaticRotateArgs(expr.right);
     if (existing) {
-      const [oldX, oldY, oldZ] = existing;
-      const updatedCall = formatRotateCall(oldX + rxDeg, oldY + ryDeg, oldZ + rzDeg);
+      const canMergePivot =
+        pivot === undefined || samePivot(existing.origin, requestedPivot);
 
-      if (!updatedCall) {
-        const gap = source.slice(expr.left.span.end, expr.right.span.start);
-        const pipeMatch = gap.match(/(?:\r?\n[ \t]*|[ \t]*)\|>\s*$/);
-        const removeStart = pipeMatch
-          ? expr.right.span.start - pipeMatch[0].length
-          : expr.left.span.end;
-        const code = source.slice(0, removeStart) + source.slice(expr.right.span.end);
-        const { line, col } = offsetToLineCol(code, removeStart);
+      if (canMergePivot) {
+        const [oldX, oldY, oldZ] = existing.angles;
+        const rOld = buildFormaRotationMatrix(oldX, oldY, oldZ);
+        const rDelta = buildFormaRotationMatrix(rxDeg, ryDeg, rzDeg);
+        const [newX, newY, newZ] = decomposeFormaEulerDeg(mat3Mul(rDelta, rOld));
+        const mergedPivot = existing.origin ?? requestedPivot;
+        const updatedCall = formatRotateCall(newX, newY, newZ, mergedPivot);
+
+        if (!updatedCall) {
+          const gap = source.slice(expr.left.span.end, expr.right.span.start);
+          const pipeMatch = gap.match(/(?:\r?\n[ \t]*|[ \t]*)\|>\s*$/);
+          const removeStart = pipeMatch
+            ? expr.right.span.start - pipeMatch[0].length
+            : expr.left.span.end;
+          const code = source.slice(0, removeStart) + source.slice(expr.right.span.end);
+          const { line, col } = offsetToLineCol(code, removeStart);
+          return {
+            code,
+            insertedSpan: { start: removeStart, end: removeStart, line, col },
+          };
+        }
+
+        const code = replaceSpan(source, expr.right.span, updatedCall);
         return {
           code,
-          insertedSpan: { start: removeStart, end: removeStart, line, col },
+          insertedSpan: {
+            start: expr.right.span.start,
+            end: expr.right.span.start + updatedCall.length,
+            line: expr.right.span.line,
+            col: expr.right.span.col,
+          },
         };
       }
-
-      const code = replaceSpan(source, expr.right.span, updatedCall);
-      return {
-        code,
-        insertedSpan: {
-          start: expr.right.span.start,
-          end: expr.right.span.start + updatedCall.length,
-          line: expr.right.span.line,
-          col: expr.right.span.col,
-        },
-      };
     }
   }
 
-  const call = formatRotateCall(rxDeg, ryDeg, rzDeg);
+  const call = formatRotateCall(rxDeg, ryDeg, rzDeg, requestedPivot);
   if (!call) {
     const pos = expr ? expr.span.end : source.length;
     const { line, col } = offsetToLineCol(source, pos);

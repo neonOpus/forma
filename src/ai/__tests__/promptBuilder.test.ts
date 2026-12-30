@@ -517,7 +517,8 @@ describe('callAiCoDesigner', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toContain('generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
-    expect(url).toContain('key=test-gem-key');
+    expect(url).not.toContain('key=');
+    expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('test-gem-key');
     expect(init.method).toBe('POST');
     expect(res.code).toBe('part cube = box(20mm, 20mm, 20mm)');
   });
@@ -547,7 +548,37 @@ describe('callAiCoDesigner', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('https://api.openai.com/v1/chat/completions');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer sk-test');
+    expect(JSON.parse(String(init.body)).temperature).toBe(0.2);
     expect(res.code).toBe('part pin = cylinder(d: 6mm, h: 25mm)');
+  });
+
+  it('omits temperature for OpenAI reasoning models (o1, o3-mini, o4-mini) to avoid HTTP 400', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: '```forma\npart boss = cylinder(d: 12mm, h: 10mm)\n```',
+            },
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const reasoningModel of ['o1', 'o3-mini', 'o4-mini']) {
+      fetchMock.mockClear();
+      const res = await callAiCoDesigner(
+        { provider: 'openai', apiKey: 'sk-test', model: reasoningModel },
+        'SYS',
+        'USR'
+      );
+      expect(res.code).toBe('part boss = cylinder(d: 12mm, h: 10mm)');
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const parsedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      expect(parsedBody).not.toHaveProperty('temperature');
+    }
   });
 
   it('calls Local Ollama /api/chat endpoint without requiring an API key', async () => {

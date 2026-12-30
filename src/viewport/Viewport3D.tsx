@@ -47,6 +47,7 @@ import {
   createStudioEnvironment,
   createStudioLights,
   disposeObject3D,
+  distanceSqPointToSegment2D,
   findTangentEdgeChain,
   formatMultiEdgeSelector,
   formatMultiFaceSelector,
@@ -54,6 +55,7 @@ import {
   isSameSelection,
   isSameSketchPlane,
   pickEntityAtPointer,
+  projectSegmentToScreen,
   round2,
   syncOrthoFromPerspective,
   syncPerspectiveFromOrtho,
@@ -80,6 +82,16 @@ import {
 } from './smartMeasure';
 import { ViewCube, type ViewCubeHandle } from './ViewCube';
 import { FemVisualsController } from './FemVisuals';
+import { HolePreviewVisual } from './HolePreviewVisual';
+import {
+  extractFaceBoundaryFeatures,
+  snapHolePointOnFace,
+  type FaceBoundaryFeatures,
+  type HoleFaceBasis,
+  type HolePreviewState,
+  type HoleSnapKind,
+} from './holePlacement';
+import type { AssemblyHighlightSpec } from '../ui/AssemblyPanel';
 import type { FeaVisualSpec } from '../analysis/femTypes';
 import type { PartMotionTransform } from '../sim/motion';
 
@@ -113,6 +125,15 @@ export interface Viewport3DProps {
   feaVisualSpec?: FeaVisualSpec | null;
   onContextMenu?: (payload: { x: number; y: number; target: SelectionTarget | null }) => void;
   onSnapshotCaptured?: (filename: string) => void;
+  holePreview?: HolePreviewState | null;
+  holePickingRefEdge?: boolean;
+  onHoleMovePoint?: (
+    nextPoint: [number, number, number],
+    snap: { kind: HoleSnapKind; label?: string; anchor?: [number, number, number]; radiusMm?: number }
+  ) => void;
+  onHolePickRefEdge?: (edgeIndex: number) => void;
+  assemblyHighlight?: AssemblyHighlightSpec | null;
+  explodeOffsets?: ReadonlyMap<string, [number, number, number]> | null;
 }
 
 interface CameraTransition {
@@ -130,7 +151,7 @@ interface CameraTransition {
 
 const WORLD_UP_Z = new THREE.Vector3(0, 0, 1);
 
-// Scratch math objects for zero-GC 60fps projection bridge & animation loop
+// Scratch math objects for zero-GC 60fps projection bridge, hole dragging & animation loop
 const _interpUp = new THREE.Vector3();
 const _reticleWorldPos = new THREE.Vector3();
 const _projVec = new THREE.Vector3();
@@ -144,6 +165,23 @@ const _projHit = new THREE.Vector3();
 const _gizmoNdc = new THREE.Vector2();
 const _gizmoProxyDir = new THREE.Vector3();
 const _gizmoOrthoProxyCam = new THREE.PerspectiveCamera(38, 1, 0.1, 1_000_000);
+const _holeRaycaster = new THREE.Raycaster();
+const _holePlane = new THREE.Plane();
+const _holeNormal = new THREE.Vector3();
+const _holeOrigin = new THREE.Vector3();
+const _holeHitVec = new THREE.Vector3();
+const _holeHandleWorld = new THREE.Vector3();
+const _holeHandleView = new THREE.Vector3();
+const _holeInvMat = new THREE.Matrix4();
+const _holeSegA = new THREE.Vector3();
+const _holeSegB = new THREE.Vector3();
+const _holeScrA = new THREE.Vector2();
+const _holeScrB = new THREE.Vector2();
+const _holeEntryVec = new THREE.Vector3();
+const _tfAxis = new THREE.Vector3();
+const _tfPivot = new THREE.Vector3();
+const _tfRotPivot = new THREE.Vector3();
+const _tfQuat = new THREE.Quaternion();
 
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
@@ -337,6 +375,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   feaVisualSpec = null,
   onContextMenu,
   onSnapshotCaptured,
+  holePreview = null,
+  holePickingRefEdge = false,
+  onHoleMovePoint,
+  onHolePickRefEdge,
+  assemblyHighlight = null,
+  explodeOffsets = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -357,6 +401,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const [gizmoHud, setGizmoHud] = useState<GizmoHudState | null>(null);
   const [isGizmoHovered, setIsGizmoHovered] = useState<boolean>(false);
   const [isGizmoDragging, setIsGizmoDragging] = useState<boolean>(false);
+  const [isHoleDragging, setIsHoleDragging] = useState<boolean>(false);
+  const [isHoleHandleHovered, setIsHoleHandleHovered] = useState<boolean>(false);
   const [measureEntities, setMeasureEntities] = useState<
     [SelectionTarget | null, SelectionTarget | null]
   >([null, null]);
@@ -372,11 +418,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const partsRootRef = useRef<THREE.Group | null>(null);
   const hoverRootRef = useRef<THREE.Group | null>(null);
   const selectionRootRef = useRef<THREE.Group | null>(null);
+  const assemblyHighlightRootRef = useRef<THREE.Group | null>(null);
   const sectionGuideRootRef = useRef<THREE.Group | null>(null);
   const sketchPlaneRootRef = useRef<THREE.Group | null>(null);
   const gizmoRef = useRef<TransformGizmo | null>(null);
   const measureVisualRef = useRef<MeasureToolVisual | null>(null);
   const femVisualsRef = useRef<FemVisualsController | null>(null);
+  const holeVisualRef = useRef<HolePreviewVisual | null>(null);
   const reticleRef = useRef<THREE.Group | null>(null);
   const projectionBridgeRef = useRef<SketchProjectionBridge | null>(null);
   const hasNotifiedBridgeRef = useRef<boolean>(false);
@@ -385,8 +433,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 1, height: 1 });
   const resolutionRef = useRef<THREE.Vector2>(new THREE.Vector2(1, 1));
   const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(0, 0, -1), 25));
+  const invalidateRef = useRef<(updateShadow?: boolean) => void>(() => {});
+  const lastHoleCamWorldHRef = useRef<number>(-1);
 
-  // Synced state refs for event handlers & RAF loop
+  // Synced state refs for event handlers & on-demand render loop
   const partsRef = useRef<TessellatedPart[]>(parts);
   partsRef.current = parts;
   const selectionRef = useRef<SelectionTarget | null>(selection);
@@ -424,6 +474,83 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const onContextMenuRef = useRef(onContextMenu);
   onContextMenuRef.current = onContextMenu;
   const rightPointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const holePreviewRef = useRef<HolePreviewState | null>(holePreview);
+  holePreviewRef.current = holePreview;
+  const holePickingRefEdgeRef = useRef<boolean>(holePickingRefEdge);
+  holePickingRefEdgeRef.current = holePickingRefEdge;
+  const onHoleMovePointRef = useRef(onHoleMovePoint);
+  onHoleMovePointRef.current = onHoleMovePoint;
+  const onHolePickRefEdgeRef = useRef(onHolePickRefEdge);
+  onHolePickRefEdgeRef.current = onHolePickRefEdge;
+  const assemblyHighlightRef = useRef<AssemblyHighlightSpec | null>(assemblyHighlight);
+  assemblyHighlightRef.current = assemblyHighlight;
+  const explodeOffsetsRef = useRef<ReadonlyMap<string, [number, number, number]> | null>(
+    explodeOffsets
+  );
+  explodeOffsetsRef.current = explodeOffsets;
+  const motionTransformsRef = useRef<Record<string, PartMotionTransform> | null>(motionTransforms);
+  motionTransformsRef.current = motionTransforms;
+  const holeDraggingRef = useRef<boolean>(false);
+  const holeDragPointerIdRef = useRef<number | null>(null);
+  const holeFeaturesCacheRef = useRef<{
+    key: string;
+    context: {
+      part: TessellatedPart;
+      face: FaceMeta;
+      basis: HoleFaceBasis;
+      features: FaceBoundaryFeatures;
+    };
+  } | null>(null);
+
+  // Cached boundary features for active hole placement face (avoids re-extracting on drag moves)
+  const holeFaceContext = useMemo(() => {
+    if (!holePreview?.active) return null;
+    const part =
+      parts.find((p) => p.id === holePreview.partId) ??
+      parts.find((p) => p.name === holePreview.partName);
+    if (!part) return null;
+    const face =
+      part.faces[holePreview.faceIndex]?.index === holePreview.faceIndex
+        ? part.faces[holePreview.faceIndex]
+        : part.faces.find((f) => f.index === holePreview.faceIndex);
+    if (!face) return null;
+
+    const cacheKey = `${part.id}|${part.contentHash ?? ''}|${part.edges.length}|${face.index}|${holePreview.faceOrigin.join(',')}|${holePreview.normal.join(',')}|${holePreview.uAxis.join(',')}|${holePreview.vAxis.join(',')}`;
+    if (holeFeaturesCacheRef.current?.key === cacheKey) {
+      return holeFeaturesCacheRef.current.context;
+    }
+
+    const basis: HoleFaceBasis = {
+      origin: holePreview.faceOrigin,
+      normal: holePreview.normal,
+      uAxis: holePreview.uAxis,
+      vAxis: holePreview.vAxis,
+    };
+    const features = extractFaceBoundaryFeatures(part, face, basis);
+    const context = { part, face, basis, features };
+    holeFeaturesCacheRef.current = { key: cacheKey, context };
+    return context;
+  }, [
+    holePreview?.active,
+    holePreview?.partId,
+    holePreview?.partName,
+    holePreview?.faceIndex,
+    holePreview?.faceOrigin[0],
+    holePreview?.faceOrigin[1],
+    holePreview?.faceOrigin[2],
+    holePreview?.normal[0],
+    holePreview?.normal[1],
+    holePreview?.normal[2],
+    holePreview?.uAxis[0],
+    holePreview?.uAxis[1],
+    holePreview?.uAxis[2],
+    holePreview?.vAxis[0],
+    holePreview?.vAxis[1],
+    holePreview?.vAxis[2],
+    parts,
+  ]);
+  const holeFaceContextRef = useRef(holeFaceContext);
+  holeFaceContextRef.current = holeFaceContext;
 
   // Camera transition, sketch lock, & auto-fit tracking
   const hasAutoFittedRef = useRef<boolean>(false);
@@ -464,6 +591,54 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
   }, []);
 
+  const applyPartGroupTransforms = useCallback(() => {
+    const records = partRecordsRef.current;
+    if (!records.length) return;
+    const motion = motionTransformsRef.current;
+    const explode = explodeOffsetsRef.current;
+
+    for (const rec of records) {
+      const exp = explode?.get(rec.part.name);
+      const ox = exp ? exp[0] : 0;
+      const oy = exp ? exp[1] : 0;
+      const oz = exp ? exp[2] : 0;
+
+      const tf = motion?.[rec.part.name];
+      const hasMotion =
+        tf !== undefined &&
+        (Math.abs(tf.rotationAngleRad) >= 1e-7 ||
+          Math.abs(tf.translation[0]) >= 1e-7 ||
+          Math.abs(tf.translation[1]) >= 1e-7 ||
+          Math.abs(tf.translation[2]) >= 1e-7);
+
+      if (!hasMotion) {
+        rec.group.position.set(ox, oy, oz);
+        rec.group.quaternion.identity();
+      } else {
+        _tfAxis.set(tf.rotationAxis[0], tf.rotationAxis[1], tf.rotationAxis[2]);
+        if (_tfAxis.lengthSq() < 1e-9) {
+          _tfAxis.set(0, 0, 1);
+        } else {
+          _tfAxis.normalize();
+        }
+        _tfQuat.setFromAxisAngle(_tfAxis, tf.rotationAngleRad);
+
+        // Exact pivot transform composed cleanly with explode offset:
+        // world(v) = R*(v - pivot) + pivot + translation + explodeOffset
+        _tfPivot.set(tf.pivot[0], tf.pivot[1], tf.pivot[2]);
+        _tfRotPivot.copy(_tfPivot).applyQuaternion(_tfQuat);
+
+        rec.group.quaternion.copy(_tfQuat);
+        rec.group.position.set(
+          _tfPivot.x - _tfRotPivot.x + tf.translation[0] + ox,
+          _tfPivot.y - _tfRotPivot.y + tf.translation[1] + oy,
+          _tfPivot.z - _tfRotPivot.z + tf.translation[2] + oz
+        );
+      }
+      rec.group.updateMatrixWorld(true);
+    }
+  }, []);
+
   const rebuildHighlightGroup = useCallback(
     (
       group: THREE.Group | null,
@@ -479,19 +654,44 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
 
       // Suppress 3D face/edge selection & hover highlights while sketching on a plane
-      if (sketchPlaneRef.current !== null) return;
-      if (!target) return;
+      if (sketchPlaneRef.current !== null) {
+        invalidateRef.current(false);
+        return;
+      }
+      if (!target) {
+        invalidateRef.current(false);
+        return;
+      }
 
       const part = resolvePartForSelection(partsRef.current, target);
-      if (!part) return;
-      if (hiddenPartNamesRef.current?.has(part.name)) return;
+      if (!part) {
+        invalidateRef.current(false);
+        return;
+      }
+      if (hiddenPartNamesRef.current?.has(part.name)) {
+        invalidateRef.current(false);
+        return;
+      }
+
+      const partRecord = partRecordsRef.current.find(
+        (r) => r.part.id === part.id || r.part.name === part.name
+      );
+      const container = new THREE.Group();
+      if (partRecord) {
+        container.position.copy(partRecord.group.position);
+        container.quaternion.copy(partRecord.group.quaternion);
+      }
+      group.add(container);
 
       const clippingPlanes = getActiveClippingPlanes();
       const colorHex = kind === 'selection' ? 0xf59e0b : 0x38bdf8;
 
       if (target.kind === 'edge' && target.edge) {
         const edge = resolveEdgeForSelection(part, target.edge);
-        if (!edge) return;
+        if (!edge) {
+          invalidateRef.current(false);
+          return;
+        }
         const linewidth = kind === 'selection' ? 5 : 4;
         const highlighted = new Set<number>([edge.index]);
         const line = buildEdgeHighlightLine(
@@ -502,7 +702,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           clippingPlanes
         );
         if (line) {
-          group.add(line);
+          container.add(line);
         }
         if (target.extraEdges && target.extraEdges.length > 0) {
           for (const extra of target.extraEdges) {
@@ -517,13 +717,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               clippingPlanes
             );
             if (extraLine) {
-              group.add(extraLine);
+              container.add(extraLine);
             }
           }
         }
       } else if (target.kind === 'face' && target.face) {
         const face = resolveFaceForSelection(part, target.face);
-        if (!face) return;
+        if (!face) {
+          invalidateRef.current(false);
+          return;
+        }
         const opacity = kind === 'selection' ? 0.36 : 0.28;
         const highlightedFaces = new Set<number>([face.index]);
         const faceMesh = buildFaceHighlightMesh(
@@ -534,7 +737,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           clippingPlanes
         );
         if (faceMesh) {
-          group.add(faceMesh);
+          container.add(faceMesh);
         }
 
         if (target.extraFaces && target.extraFaces.length > 0) {
@@ -550,13 +753,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               clippingPlanes
             );
             if (extraMesh) {
-              group.add(extraMesh);
+              container.add(extraMesh);
             }
           }
         }
 
         // Sleek glowing 3D Target Reticle at the exact click point for selected faces
-        if (kind === 'selection' && target.hitPoint) {
+        // (suppressed while true-diameter interactive HolePreviewVisual is active!)
+        if (kind === 'selection' && target.hitPoint && !holePreviewRef.current?.active) {
           const [hx, hy, hz] = target.hitPoint;
           const margin = 2.0;
           const withinPartBbox =
@@ -592,11 +796,33 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                 .copy(basePt)
                 .addScaledVector(baseNorm, Math.max(0.05, scale * 0.035));
             }
-            group.add(reticle);
+            container.add(reticle);
             reticleRef.current = reticle;
           }
         }
+      } else if (target.kind === 'part') {
+        const partGeo = partRecord ? partRecord.mesh.geometry : buildPartMeshGeometry(part);
+        const partMat = new THREE.MeshBasicMaterial({
+          color: 0x4f8ef7,
+          transparent: true,
+          opacity: kind === 'selection' ? 0.15 : 0.1,
+          side: THREE.DoubleSide,
+          depthTest: true,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+          clippingPlanes,
+        });
+        const partOverlay = new THREE.Mesh(partGeo, partMat);
+        if (partRecord) {
+          partOverlay.userData.sharedGeometry = true;
+        }
+        partOverlay.renderOrder = 3;
+        container.add(partOverlay);
       }
+
+      invalidateRef.current(false);
     },
     [getActiveClippingPlanes]
   );
@@ -671,6 +897,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         camera.position.copy(endPos);
         camera.up.copy(normalizedEndUp);
         camera.lookAt(controls.target);
+        invalidateRef.current(false);
         return;
       }
 
@@ -699,6 +926,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         startTime: performance.now(),
         durationMs,
       };
+      invalidateRef.current(false);
     },
     []
   );
@@ -798,6 +1026,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         displayMode: displayModeRef.current,
         clipPlane: sectionEnabledRef.current ? clipPlaneRef.current : null,
         edgeThresholdPx: 9,
+        includeSmoothEdges: measureActiveRef.current,
       });
     },
     []
@@ -813,7 +1042,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     viewportSizeRef.current = { width: initialW, height: initialH };
     resolutionRef.current.set(initialW, initialH);
 
-    // WebGL Renderer
+    // WebGL Renderer with static shadow maps (re-rendered only when geometry/transforms change!)
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
       alpha: true,
@@ -826,6 +1055,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     renderer.toneMappingExposure = 1.06;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
     renderer.localClippingEnabled = false;
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -892,6 +1123,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(selectionRoot);
     selectionRootRef.current = selectionRoot;
 
+    const assemblyHighlightRoot = new THREE.Group();
+    assemblyHighlightRoot.name = 'AssemblyHighlightRoot';
+    scene.add(assemblyHighlightRoot);
+    assemblyHighlightRootRef.current = assemblyHighlightRoot;
+
     const sectionGuideRoot = new THREE.Group();
     sectionGuideRoot.name = 'SectionGuideRoot';
     sectionGuideRoot.visible = false;
@@ -918,7 +1154,38 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(femVisuals.root);
     femVisualsRef.current = femVisuals;
 
+    // Dual-Pass X-Ray Interactive 3D Hole Placement Preview
+    const holePreviewVisual = new HolePreviewVisual();
+    scene.add(holePreviewVisual.root);
+    holeVisualRef.current = holePreviewVisual;
+
     const domEl = renderer.domElement;
+
+    // On-demand render scheduler state (zero idle GPU frames when settled!)
+    let animFrameId: number | null = null;
+    let needsRender = false;
+    let isRendering = false;
+    let controlsInteracting = false;
+    let dampingGraceFrames = 0;
+    let disposed = false;
+    let renderCount = 0;
+
+    const scheduleFrame = () => {
+      if (disposed || animFrameId !== null) return;
+      animFrameId = requestAnimationFrame(renderFrame);
+    };
+
+    const invalidate = (updateShadow = false) => {
+      if (disposed) return;
+      if (updateShadow) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      needsRender = true;
+      if (!isRendering) {
+        scheduleFrame();
+      }
+    };
+    invalidateRef.current = invalidate;
 
     const clientToNdc = (clientX: number, clientY: number): THREE.Vector2 | null => {
       const rect = host.getBoundingClientRect();
@@ -928,7 +1195,238 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       return _gizmoNdc.set((px / rect.width) * 2 - 1, -(py / rect.height) * 2 + 1);
     };
 
-    // Attach capture-phase pointerdown BEFORE OrbitControls so gizmo drags cleanly preempt orbiting
+    const setOrthoSafeHoleRaycaster = (
+      ndc: THREE.Vector2,
+      cam: THREE.PerspectiveCamera | THREE.OrthographicCamera
+    ) => {
+      cam.updateMatrixWorld();
+      _holeRaycaster.setFromCamera(ndc, cam);
+      if ((cam as THREE.OrthographicCamera).isOrthographicCamera) {
+        _holeRaycaster.ray.origin.addScaledVector(_holeRaycaster.ray.direction, cam.near);
+      }
+    };
+
+    const getHoleTargetRecord = (hp: HolePreviewState): PartRenderRecord | undefined =>
+      partRecordsRef.current.find(
+        (r) => r.part.id === hp.partId || r.part.name === hp.partName
+      );
+
+    const resolveActiveHoleContext = (hp: HolePreviewState) => {
+      const cached = holeFaceContextRef.current;
+      if (
+        cached &&
+        (cached.part.id === hp.partId || cached.part.name === hp.partName) &&
+        cached.face.index === hp.faceIndex
+      ) {
+        return cached;
+      }
+      const part =
+        partsRef.current.find((p) => p.id === hp.partId) ??
+        partsRef.current.find((p) => p.name === hp.partName);
+      if (!part) return null;
+      const face =
+        part.faces[hp.faceIndex]?.index === hp.faceIndex
+          ? part.faces[hp.faceIndex]
+          : part.faces.find((f) => f.index === hp.faceIndex);
+      if (!face) return null;
+      const basis: HoleFaceBasis = {
+        origin: hp.faceOrigin,
+        normal: hp.normal,
+        uAxis: hp.uAxis,
+        vAxis: hp.vAxis,
+      };
+      const features = extractFaceBoundaryFeatures(part, face, basis);
+      return { part, face, basis, features };
+    };
+
+    const isPointerOverHoleHandle = (
+      clientX: number,
+      clientY: number,
+      ndc: THREE.Vector2,
+      cam: THREE.PerspectiveCamera | THREE.OrthographicCamera
+    ): boolean => {
+      const hp = holePreviewRef.current;
+      if (!hp?.active || !holePreviewVisual.dragHandleMesh.visible) return false;
+
+      holePreviewVisual.root.updateMatrixWorld(true);
+      setOrthoSafeHoleRaycaster(ndc, cam);
+      if (_holeRaycaster.intersectObject(holePreviewVisual.dragHandleMesh, false).length > 0) {
+        return true;
+      }
+
+      // Generous 14px screen-space grab halo around central yellow handle dot
+      const rect = host.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      holePreviewVisual.dragHandleMesh.getWorldPosition(_holeHandleWorld);
+      _holeHandleView.copy(_holeHandleWorld).applyMatrix4(cam.matrixWorldInverse);
+      const isOrtho = (cam as THREE.OrthographicCamera).isOrthographicCamera === true;
+      const nearZ = isOrtho ? -cam.near : -(cam.near + 0.01);
+      if (_holeHandleView.z > nearZ) return false;
+      _holeHandleView.applyMatrix4(cam.projectionMatrix);
+      const sx = (_holeHandleView.x * 0.5 + 0.5) * rect.width;
+      const sy = (-_holeHandleView.y * 0.5 + 0.5) * rect.height;
+      const dx = px - sx;
+      const dy = py - sy;
+      return dx * dx + dy * dy <= 14 * 14;
+    };
+
+    const pickNearestRefEdgeOnHoleFace = (
+      clientX: number,
+      clientY: number,
+      maxDistPx: number
+    ): number | null => {
+      const hp = holePreviewRef.current;
+      const cam = activeCameraRef.current;
+      if (!hp?.active || !cam) return null;
+
+      const rect = host.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+
+      const ctx = resolveActiveHoleContext(hp);
+      if (!ctx || ctx.features.linearEdges.length === 0) return null;
+
+      cam.updateMatrixWorld();
+      const targetRec = getHoleTargetRecord(hp);
+      const worldMat = targetRec ? targetRec.group.matrixWorld : null;
+
+      let bestEdgeIndex: number | null = null;
+      let bestDistSq = maxDistPx * maxDistPx;
+
+      for (const linEdge of ctx.features.linearEdges) {
+        _holeSegA.set(linEdge.start[0], linEdge.start[1], linEdge.start[2]);
+        _holeSegB.set(linEdge.end[0], linEdge.end[1], linEdge.end[2]);
+        if (worldMat) {
+          _holeSegA.applyMatrix4(worldMat);
+          _holeSegB.applyMatrix4(worldMat);
+        }
+        if (
+          !projectSegmentToScreen(
+            _holeSegA,
+            _holeSegB,
+            cam,
+            rect.width,
+            rect.height,
+            _holeScrA,
+            _holeScrB
+          )
+        ) {
+          continue;
+        }
+        const { distSq } = distanceSqPointToSegment2D(
+          px,
+          py,
+          _holeScrA.x,
+          _holeScrA.y,
+          _holeScrB.x,
+          _holeScrB.y
+        );
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          bestEdgeIndex = linEdge.edgeIndex;
+        }
+      }
+
+      return bestEdgeIndex;
+    };
+
+    const computeSnappedHolePoint = (
+      clientX: number,
+      clientY: number,
+      fineSnap: boolean
+    ) => {
+      const hp = holePreviewRef.current;
+      const cam = activeCameraRef.current;
+      if (!hp?.active || !cam) return null;
+
+      const ndc = clientToNdc(clientX, clientY);
+      if (!ndc) return null;
+
+      setOrthoSafeHoleRaycaster(ndc, cam);
+
+      // Transform ray into target part local space if exploded or animated
+      const targetRec = getHoleTargetRecord(hp);
+      if (targetRec) {
+        targetRec.group.updateMatrixWorld(false);
+        const pos = targetRec.group.position;
+        const q = targetRec.group.quaternion;
+        if (
+          pos.x !== 0 || pos.y !== 0 || pos.z !== 0 ||
+          q.x !== 0 || q.y !== 0 || q.z !== 0 || q.w !== 1
+        ) {
+          _holeInvMat.copy(targetRec.group.matrixWorld).invert();
+          _holeRaycaster.ray.applyMatrix4(_holeInvMat);
+        }
+      }
+
+      _holeNormal.set(hp.normal[0], hp.normal[1], hp.normal[2]);
+      if (_holeNormal.lengthSq() < 1e-10) return null;
+      _holeNormal.normalize();
+      _holeOrigin.set(hp.faceOrigin[0], hp.faceOrigin[1], hp.faceOrigin[2]);
+      _holePlane.setFromNormalAndCoplanarPoint(_holeNormal, _holeOrigin);
+
+      const hit = _holeRaycaster.ray.intersectPlane(_holePlane, _holeHitVec);
+      if (!hit) return null;
+
+      const ctx = resolveActiveHoleContext(hp);
+      const basis: HoleFaceBasis = ctx?.basis ?? {
+        origin: hp.faceOrigin,
+        normal: hp.normal,
+        uAxis: hp.uAxis,
+        vAxis: hp.vAxis,
+      };
+      const features: FaceBoundaryFeatures = ctx?.features ?? {
+        circles: [],
+        linearEdges: [],
+      };
+
+      const worldHitForScale = _holeEntryVec.copy(hit);
+      if (targetRec) {
+        worldHitForScale.applyMatrix4(targetRec.group.matrixWorld);
+      }
+      const worldH = getCameraWorldHeightAtPoint(cam, worldHitForScale);
+      const pxH = Math.max(1, viewportSizeRef.current.height);
+      const rawSnapRadius = THREE.MathUtils.clamp((worldH / pxH) * 14, 0.8, 12.0);
+      const adaptiveRadius = fineSnap ? Math.max(0.5, rawSnapRadius * 0.4) : rawSnapRadius;
+
+      return snapHolePointOnFace(
+        [hit.x, hit.y, hit.z],
+        basis,
+        features,
+        {
+          gridStepMm: 1.0,
+          fineSnap,
+          snapRadiusMm: adaptiveRadius,
+        }
+      );
+    };
+
+    const finishHoleDrag = () => {
+      if (!holeDraggingRef.current) return;
+      holeDraggingRef.current = false;
+      setIsHoleDragging(false);
+      if (holeDragPointerIdRef.current !== null) {
+        try {
+          if (domEl.hasPointerCapture(holeDragPointerIdRef.current)) {
+            domEl.releasePointerCapture(holeDragPointerIdRef.current);
+          }
+        } catch {
+          // Ignore pointer capture release errors
+        }
+        holeDragPointerIdRef.current = null;
+      }
+      if (controlsRef.current) {
+        controlsRef.current.enabled = true;
+      }
+      pointerDownRef.current = null;
+      isOrbitDraggingRef.current = false;
+      invalidate(false);
+    };
+
+    // Attach capture-phase pointerdown BEFORE OrbitControls so hole & gizmo drags cleanly preempt orbiting
     const handlePointerDown = (e: PointerEvent) => {
       // Disable 3D face/edge picking & gizmo interaction while Sketch Mode is active
       if (sketchPlaneRef.current !== null) {
@@ -938,6 +1436,59 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       if (e.button === 0) {
         const ndc = clientToNdc(e.clientX, e.clientY);
         const activeCam = activeCameraRef.current;
+
+        // 1. Hole Reference-Edge Picking mode: pick nearest straight edge on active face plane
+        if (holePreviewRef.current?.active && holePickingRefEdgeRef.current) {
+          const pickedEdgeIdx = pickNearestRefEdgeOnHoleFace(e.clientX, e.clientY, 22);
+          if (pickedEdgeIdx !== null) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            onHolePickRefEdgeRef.current?.(pickedEdgeIdx);
+            pointerDownRef.current = null;
+            isOrbitDraggingRef.current = false;
+            invalidate(false);
+            return;
+          }
+          // Missed edge on pointerdown: allow orbiting if dragged, consume short click in pointerup
+          pointerDownRef.current = { x: e.clientX, y: e.clientY, button: e.button };
+          isOrbitDraggingRef.current = false;
+          return;
+        }
+
+        // 2. Interactive Hole Center Drag Handle (ortho-safe raycast + grab halo)
+        if (
+          holePreviewRef.current?.active &&
+          ndc &&
+          activeCam &&
+          isPointerOverHoleHandle(e.clientX, e.clientY, ndc, activeCam)
+        ) {
+          holeDraggingRef.current = true;
+          setIsHoleDragging(true);
+          setIsHoleHandleHovered(true);
+          if (controlsRef.current) {
+            controlsRef.current.enabled = false;
+          }
+          try {
+            domEl.setPointerCapture(e.pointerId);
+            holeDragPointerIdRef.current = e.pointerId;
+          } catch {
+            holeDragPointerIdRef.current = null;
+          }
+          e.stopImmediatePropagation();
+          pointerDownRef.current = null;
+          isOrbitDraggingRef.current = false;
+          pendingPickCoordsRef.current = null;
+          if (pickRafRef.current !== null) {
+            cancelAnimationFrame(pickRafRef.current);
+            pickRafRef.current = null;
+          }
+          setHoveredTarget(null);
+          setIsPointerHoveringEntity(false);
+          invalidate(false);
+          return;
+        }
+
+        // 3. Interactive 3D Transform / Push-Pull / Fillet / Chamfer Gizmo
         if (
           ndc &&
           activeCam &&
@@ -964,6 +1515,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           setIsGizmoHovered(true);
           setIsGizmoDragging(true);
           setGizmoHud(gizmo.getHudState());
+          invalidate(false);
           return;
         }
 
@@ -1006,8 +1558,25 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     const handleControlStart = () => {
       transitionRef.current = null;
+      controlsInteracting = true;
+      invalidate(false);
+    };
+    const handleControlChange = () => {
+      invalidate(false);
+    };
+    const handleControlEnd = () => {
+      controlsInteracting = false;
+      dampingGraceFrames = 2;
+      invalidate(false);
+    };
+    const handleWheel = () => {
+      dampingGraceFrames = 2;
+      invalidate(false);
     };
     controls.addEventListener('start', handleControlStart);
+    controls.addEventListener('change', handleControlChange);
+    controls.addEventListener('end', handleControlEnd);
+    domEl.addEventListener('wheel', handleWheel, { passive: true });
 
     // Expose live 60fps SketchProjectionBridge for SketchOverlay (accurate in both Persp & Ortho!)
     const bridge: SketchProjectionBridge = {
@@ -1101,12 +1670,27 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
         renderer.setSize(w, h, false);
         updateLineMaterialResolutions(w, h);
+        invalidate(false);
       }
     });
     resizeObserver.observe(host);
 
-    // Window-level pointer move for active gizmo dragging (smooth even past canvas borders)
+    // Window-level pointer move for active hole dragging or gizmo dragging (smooth even past canvas borders)
     const handleWindowPointerMove = (e: PointerEvent) => {
+      if (holeDraggingRef.current && holePreviewRef.current?.active) {
+        const res = computeSnappedHolePoint(e.clientX, e.clientY, e.shiftKey);
+        if (res) {
+          onHoleMovePointRef.current?.(res.point, {
+            kind: res.snapKind,
+            label: res.snapLabel,
+            anchor: res.snapAnchor,
+            radiusMm: res.snapRadiusMm,
+          });
+          invalidate(false);
+        }
+        return;
+      }
+
       if (!gizmo.isDragging()) return;
       const ndc = clientToNdc(e.clientX, e.clientY);
       const activeCam = activeCameraRef.current;
@@ -1117,10 +1701,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         e.shiftKey
       );
       setGizmoHud(hud);
+      invalidate(false);
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      if (gizmo.isDragging()) return;
+      if (holeDraggingRef.current || gizmo.isDragging()) return;
       if (sketchPlaneRef.current !== null) return;
 
       if (pointerDownRef.current) {
@@ -1141,11 +1726,19 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         return;
       }
 
-      // Prioritize gizmo handle hover over face/edge hover picking
       const ndc = clientToNdc(e.clientX, e.clientY);
       const activeCam = activeCameraRef.current;
-      if (ndc && activeCam && gizmo.handlePointerHover(ndc, activeCam as THREE.PerspectiveCamera)) {
-        setIsGizmoHovered(true);
+
+      // Prioritize hole center handle hover when interactive hole preview is active
+      if (
+        holePreviewRef.current?.active &&
+        !holePickingRefEdgeRef.current &&
+        ndc &&
+        activeCam &&
+        isPointerOverHoleHandle(e.clientX, e.clientY, ndc, activeCam)
+      ) {
+        setIsHoleHandleHovered(true);
+        setIsGizmoHovered(false);
         pendingPickCoordsRef.current = null;
         if (pickRafRef.current !== null) {
           cancelAnimationFrame(pickRafRef.current);
@@ -1157,7 +1750,27 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         setIsPointerHoveringEntity(false);
         return;
       }
-      setIsGizmoHovered(false);
+      setIsHoleHandleHovered(false);
+
+      // Prioritize gizmo handle hover over face/edge hover picking
+      if (ndc && activeCam && gizmo.handlePointerHover(ndc, activeCam as THREE.PerspectiveCamera)) {
+        setIsGizmoHovered(true);
+        pendingPickCoordsRef.current = null;
+        if (pickRafRef.current !== null) {
+          cancelAnimationFrame(pickRafRef.current);
+          pickRafRef.current = null;
+        }
+        if (hoveredTargetRef.current !== null) {
+          setHoveredTarget(null);
+        }
+        setIsPointerHoveringEntity(false);
+        invalidate(false);
+        return;
+      }
+      setIsGizmoHovered((prev) => {
+        if (prev) invalidate(false);
+        return false;
+      });
 
       pendingPickCoordsRef.current = { clientX: e.clientX, clientY: e.clientY };
       if (pickRafRef.current === null) {
@@ -1167,6 +1780,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           if (
             !coords ||
             isOrbitDraggingRef.current ||
+            holeDraggingRef.current ||
             gizmo.isDragging() ||
             sketchPlaneRef.current !== null
           ) {
@@ -1196,9 +1810,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       setGizmoHud(null);
       pointerDownRef.current = null;
       isOrbitDraggingRef.current = false;
+      invalidate(false);
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      if (holeDraggingRef.current) {
+        finishHoleDrag();
+        return;
+      }
+
       if (gizmo.isDragging()) {
         finishOrCancelGizmoDrag(false);
         return;
@@ -1235,7 +1855,43 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const dx = e.clientX - down.x;
         const dy = e.clientY - down.y;
         if (dx * dx + dy * dy < 25) {
+          // While picking a Hole reference edge, keep Hole mode active and allow wider fallback click
+          if (holePreviewRef.current?.active && holePickingRefEdgeRef.current) {
+            const pickedEdgeIdx = pickNearestRefEdgeOnHoleFace(e.clientX, e.clientY, 36);
+            if (pickedEdgeIdx !== null) {
+              onHolePickRefEdgeRef.current?.(pickedEdgeIdx);
+              invalidate(false);
+            }
+            isOrbitDraggingRef.current = false;
+            return;
+          }
+
           const hit = performPickAtClientCoords(e.clientX, e.clientY);
+
+          // Short click on the SAME active hole face relocates the hole instead of resetting selection
+          const hp = holePreviewRef.current;
+          if (
+            hp?.active &&
+            !measureActiveRef.current &&
+            hit &&
+            hit.kind === 'face' &&
+            (hit.partId === hp.partId || hit.partName === hp.partName) &&
+            hit.face?.index === hp.faceIndex
+          ) {
+            const res = computeSnappedHolePoint(e.clientX, e.clientY, e.shiftKey);
+            if (res) {
+              onHoleMovePointRef.current?.(res.point, {
+                kind: res.snapKind,
+                label: res.snapLabel,
+                anchor: res.snapAnchor,
+                radiusMm: res.snapRadiusMm,
+              });
+              invalidate(false);
+            }
+            isOrbitDraggingRef.current = false;
+            return;
+          }
+
           if (measureActiveRef.current && onMeasurePickPointRef.current) {
             const pt = hit?.hitPoint ?? hit?.edge?.midpoint ?? hit?.face?.centroid;
             if (pt) {
@@ -1347,6 +2003,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
 
     const handlePointerCancel = () => {
+      if (holeDraggingRef.current) {
+        finishHoleDrag();
+      }
       if (gizmo.isDragging()) {
         finishOrCancelGizmoDrag(true);
       }
@@ -1355,6 +2014,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
 
     const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && holeDraggingRef.current) {
+        e.preventDefault();
+        finishHoleDrag();
+        return;
+      }
+
       if (e.key === 'Escape' && gizmo.isDragging()) {
         e.preventDefault();
         finishOrCancelGizmoDrag(true);
@@ -1379,6 +2044,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
 
     const handleWindowBlur = () => {
+      if (holeDraggingRef.current) {
+        finishHoleDrag();
+      }
       if (gizmo.isDragging()) {
         finishOrCancelGizmoDrag(true);
       }
@@ -1390,9 +2058,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         cancelAnimationFrame(pickRafRef.current);
         pickRafRef.current = null;
       }
+      if (!holeDraggingRef.current) {
+        setIsHoleHandleHovered(false);
+      }
       if (!gizmo.isDragging()) {
         gizmo.clearHover();
         setIsGizmoHovered(false);
+        invalidate(false);
       }
       setHoveredTarget(null);
       setIsPointerHoveringEntity(false);
@@ -1400,7 +2072,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     const handleDblClick = (e: MouseEvent) => {
       if (sketchPlaneRef.current !== null || measureActiveRef.current) return;
-      if (gizmo.isDragging()) return;
+      if (gizmo.isDragging() || holeDraggingRef.current || holePreviewRef.current?.active) return;
 
       const ndc = clientToNdc(e.clientX, e.clientY);
       const activeCam = activeCameraRef.current;
@@ -1452,13 +2124,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     window.addEventListener('blur', handleWindowBlur);
     domEl.addEventListener('pointerleave', handlePointerLeave);
 
-    // Main Render Loop (always uses activeCameraRef.current for both Persp & Ortho!)
-    let animFrameId = 0;
-    const renderFrame = () => {
-      animFrameId = requestAnimationFrame(renderFrame);
+    // Event-Driven On-Demand Render Loop (0% GPU/CPU when idle, silky 60fps during orbit/damping/transitions!)
+    function renderFrame() {
+      animFrameId = null;
+      if (disposed) return;
+
+      isRendering = true;
+      needsRender = false;
 
       const activeCam = activeCameraRef.current ?? perspCamera;
       const isOrtho = activeCam === orthoCamera;
+      let keepAnimating = false;
 
       const trans = transitionRef.current;
       if (trans) {
@@ -1510,9 +2186,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           activeCam.position.copy(trans.endPos);
           activeCam.up.copy(trans.endUp);
           activeCam.lookAt(controls.target);
+        } else {
+          keepAnimating = true;
         }
       } else {
-        controls.update();
+        const controlsMoved = controls.update();
+        if (controlsMoved || controlsInteracting) {
+          keepAnimating = true;
+        }
+        if (dampingGraceFrames > 0) {
+          dampingGraceFrames--;
+          keepAnimating = true;
+        }
       }
 
       // Screen-space auto-scale for 3D Transform / Push-Pull Gizmo & 3D Measure Tool
@@ -1535,6 +2220,34 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
       measureVisual.update(activeCam);
 
+      // Keep interactive HolePreviewVisual handle crisp when camera zoom/distance shifts
+      const activeHole = holePreviewRef.current;
+      if (activeHole?.active && !sketchPlaneRef.current) {
+        _holeEntryVec.set(
+          activeHole.entryPoint[0],
+          activeHole.entryPoint[1],
+          activeHole.entryPoint[2]
+        );
+        const targetRec = getHoleTargetRecord(activeHole);
+        if (targetRec) {
+          _holeEntryVec.applyMatrix4(targetRec.group.matrixWorld);
+        }
+        const curWorldH = getCameraWorldHeightAtPoint(activeCam, _holeEntryVec);
+        const prevWorldH = lastHoleCamWorldHRef.current;
+        if (
+          prevWorldH <= 0 ||
+          Math.abs(curWorldH - prevWorldH) / Math.max(curWorldH, 1e-3) > 0.02
+        ) {
+          lastHoleCamWorldHRef.current = curWorldH;
+          holePreviewVisual.update(activeHole, targetRec?.part ?? null, activeCam);
+          if (targetRec) {
+            holePreviewVisual.root.position.copy(targetRec.group.position);
+            holePreviewVisual.root.quaternion.copy(targetRec.group.quaternion);
+            holePreviewVisual.root.updateMatrixWorld(true);
+          }
+        }
+      }
+
       // Adaptive screen-space scale & anti-z-fighting lift for face click Target Reticle
       const reticle = reticleRef.current;
       if (reticle && reticle.parent) {
@@ -1542,9 +2255,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const baseNorm = reticle.userData.baseNormal as THREE.Vector3 | undefined;
         if (basePt && baseNorm) {
           _reticleWorldPos.copy(basePt);
-          if (selectionRootRef.current) {
-            _reticleWorldPos.add(selectionRootRef.current.position);
-          }
+          reticle.parent.updateMatrixWorld(false);
+          reticle.parent.localToWorld(_reticleWorldPos);
           const worldH = getCameraWorldHeightAtPoint(activeCam, _reticleWorldPos);
           const scale = THREE.MathUtils.clamp(worldH * 0.0232, 0.35, 16);
           reticle.scale.setScalar(scale);
@@ -1555,20 +2267,53 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
 
       renderer.render(scene, activeCam);
+      renderCount++;
 
       // Imperatively sync Interactive 3D ViewCube (zero React re-renders per frame!)
       viewCubeRef.current?.syncCamera(activeCam);
+
+      isRendering = false;
+
+      if (keepAnimating || needsRender) {
+        scheduleFrame();
+      }
+    }
+
+    // Expose lightweight debug hook for E2E & performance verification
+    const debugGlobal = window as unknown as Record<string, unknown>;
+    debugGlobal.__formaViewportDebug = {
+      renderNow: (updateShadow = false) => {
+        if (disposed) return;
+        if (updateShadow) renderer.shadowMap.needsUpdate = true;
+        renderFrame();
+      },
+      invalidate: (updateShadow = false) => invalidate(updateShadow),
+      getRenderCount: () => renderCount,
+      getPartRecordCount: () => partRecordsRef.current.length,
     };
-    animFrameId = requestAnimationFrame(renderFrame);
+
+    // Paint initial studio backdrop & ground grid immediately
+    invalidate(true);
 
     return () => {
-      cancelAnimationFrame(animFrameId);
+      disposed = true;
+      invalidateRef.current = () => {};
+      if (animFrameId !== null) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+      }
       if (pickRafRef.current !== null) {
         cancelAnimationFrame(pickRafRef.current);
         pickRafRef.current = null;
       }
+      if (debugGlobal.__formaViewportDebug) {
+        delete debugGlobal.__formaViewportDebug;
+      }
       resizeObserver.disconnect();
       controls.removeEventListener('start', handleControlStart);
+      controls.removeEventListener('change', handleControlChange);
+      controls.removeEventListener('end', handleControlEnd);
+      domEl.removeEventListener('wheel', handleWheel);
       domEl.removeEventListener('pointerdown', handlePointerDown, { capture: true });
       domEl.removeEventListener('contextmenu', handleNativeContextMenu);
       domEl.removeEventListener('pointermove', handlePointerMove);
@@ -1591,10 +2336,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       measureVisualRef.current = null;
       femVisuals.dispose();
       femVisualsRef.current = null;
+      holePreviewVisual.dispose();
+      holeVisualRef.current = null;
       controls.dispose();
       disposeObject3D(partsRoot);
       disposeObject3D(hoverRoot);
       disposeObject3D(selectionRoot);
+      disposeObject3D(assemblyHighlightRoot);
       disposeObject3D(sectionGuideRoot);
       disposeObject3D(sketchPlaneRoot);
       disposeObject3D(groundGrid);
@@ -1616,6 +2364,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       partsRootRef.current = null;
       hoverRootRef.current = null;
       selectionRootRef.current = null;
+      assemblyHighlightRootRef.current = null;
       sectionGuideRootRef.current = null;
       sketchPlaneRootRef.current = null;
       gizmoRef.current = null;
@@ -1624,23 +2373,67 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
   }, [performPickAtClientCoords, updateLineMaterialResolutions]);
 
-  // Rebuild 3D Part Meshes & B-Rep Edge Lines whenever `parts` updates
+  // Diff & Synchronize 3D Part Meshes & B-Rep Edge Lines whenever `parts` updates
+  // (Reuses existing Three.js Groups, BufferGeometries, Edges, Materials & BVHs for unchanged parts!)
   useEffect(() => {
     const partsRoot = partsRootRef.current;
     if (!partsRoot) return;
-
-    // Cleanly dispose previous geometries & materials
-    disposeObject3D(partsRoot);
-    partsRoot.clear();
-    partRecordsRef.current = [];
 
     const clippingPlanes = getActiveClippingPlanes();
     const mode = displayModeRef.current;
     const castsShadow = mode === 'shaded-edges' || mode === 'shaded';
 
+    const prevById = new Map<string, PartRenderRecord>();
+    for (const rec of partRecordsRef.current) {
+      prevById.set(rec.part.id, rec);
+    }
+
+    const retainedIds = new Set<string>();
     const newRecords: PartRenderRecord[] = [];
+    let geometryChanged = false;
 
     for (const part of parts) {
+      const existing = prevById.get(part.id);
+      const isSameRef = existing !== undefined && existing.part === part;
+      const isSameHash =
+        existing !== undefined &&
+        !isSameRef &&
+        Boolean(part.contentHash) &&
+        existing.part.contentHash === part.contentHash &&
+        existing.part.positions.length === part.positions.length &&
+        existing.part.indices.length === part.indices.length;
+
+      if (existing && (isSameRef || isSameHash)) {
+        retainedIds.add(part.id);
+        existing.group.name = `Part_${part.name}`;
+        existing.group.visible = !hiddenPartNamesRef.current?.has(part.name);
+        existing.mesh.userData.partId = part.id;
+
+        const appearanceChanged =
+          !isSameRef &&
+          (existing.part.color !== part.color ||
+            existing.part.opacity !== part.opacity ||
+            existing.part.material !== part.material);
+
+        existing.part = part;
+        if (appearanceChanged) {
+          applyDisplayModeToPart(existing, mode, clippingPlanes);
+          geometryChanged = true;
+        }
+
+        newRecords.push(existing);
+        continue;
+      }
+
+      // Changed geometry for an existing part ID: dispose only this part's old group
+      if (existing) {
+        partsRoot.remove(existing.group);
+        disposeObject3D(existing.group);
+        retainedIds.add(part.id);
+      }
+
+      geometryChanged = true;
+
       const partGroup = new THREE.Group();
       partGroup.name = `Part_${part.name}`;
       partGroup.visible = !hiddenPartNamesRef.current?.has(part.name);
@@ -1673,7 +2466,19 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       });
     }
 
+    // Dispose any removed parts no longer present in `parts`
+    for (const [oldId, oldRec] of prevById) {
+      if (!retainedIds.has(oldId)) {
+        partsRoot.remove(oldRec.group);
+        disposeObject3D(oldRec.group);
+        geometryChanged = true;
+      }
+    }
+
     partRecordsRef.current = newRecords;
+
+    // Immediately compose active explodeOffsets & motionTransforms on all records
+    applyPartGroupTransforms();
 
     // Update bounding box, shadow frustum, and section cut range
     const bbox = computePartsBoundingBox(parts);
@@ -1711,9 +2516,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       transitionToPreset('iso', false);
     }
 
-    // Reset any temporary translate offset on selectionRoot and re-sync highlights & gizmo
+    // Reset any temporary translate/rotate preview offset on selectionRoot and re-sync highlights & gizmo
     if (selectionRootRef.current) {
       selectionRootRef.current.position.set(0, 0, 0);
+      selectionRootRef.current.quaternion.identity();
     }
     rebuildHighlightGroup(selectionRootRef.current, selectionRef.current, 'selection');
     setHoveredTarget(null);
@@ -1726,7 +2532,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       partRecords: newRecords,
       hidden: Boolean(sketchPlaneRef.current),
     });
-  }, [parts, getActiveClippingPlanes, rebuildHighlightGroup, transitionToPreset]);
+
+    invalidateRef.current(geometryChanged || newRecords.length > 0);
+  }, [parts, applyPartGroupTransforms, getActiveClippingPlanes, rebuildHighlightGroup, transitionToPreset]);
 
   // Notify parent if onProjectionBridgeReady callback was attached after mount
   useEffect(() => {
@@ -1761,6 +2569,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       setIsGizmoDragging(false);
       setGizmoHud(null);
     }
+    invalidateRef.current(false);
   }, [gizmoMode, selection, sketchPlane, parts]);
 
   // Zero-Rebuild GPU Part Visibility Toggle (instantly hides/shows part groups without touching OCCT!)
@@ -1783,6 +2592,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       ? null
       : hoveredTargetRef.current;
     rebuildHighlightGroup(hoverRootRef.current, effectiveHover, 'hover');
+    invalidateRef.current(true);
   }, [hiddenPartNames, parts, rebuildHighlightGroup]);
 
   // Seamless Live Perspective <-> Orthographic Switch (preserves EXACT apparent scale at controls.target!)
@@ -1821,6 +2631,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       targetCam.lookAt(controls.target);
       targetCam.updateMatrixWorld(true);
     }
+    invalidateRef.current(false);
   }, [projectionMode]);
 
   // Handle Sketch-on-Face Camera Lock & Smooth Dead-On Alignment
@@ -1919,11 +2730,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     disposeObject3D(root);
     root.clear();
 
-    if (!sketchPlane) return;
+    if (!sketchPlane) {
+      invalidateRef.current(false);
+      return;
+    }
 
     const framingBbox = getSketchFramingBbox(sketchPlane);
     const frameVisual = createSketchPlaneVisual(sketchPlane, framingBbox);
     root.add(frameVisual);
+    invalidateRef.current(false);
   }, [sketchPlane, parts, getSketchFramingBbox]);
 
   // Apply Display Mode changes in-place (zero camera movement, zero geometry rebuild)
@@ -1932,6 +2747,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     for (const record of partRecordsRef.current) {
       applyDisplayModeToPart(record, displayMode, clippingPlanes);
     }
+    invalidateRef.current(true);
   }, [displayMode, getActiveClippingPlanes]);
 
   // Rebuild section plane visual guide whenever active cut axis changes
@@ -1944,6 +2760,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     root.add(guide);
     positionSectionGuide(root, sectionAxis, sectionPosRef.current);
     root.visible = sectionEnabledRef.current;
+    invalidateRef.current(true);
   }, [sectionAxis]);
 
   // Sync 3-Axis Section Cut Plane toggle, axis, flip direction, & slice position
@@ -1956,12 +2773,19 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     updateClipPlaneForAxis(clipPlaneRef.current, sectionAxis, sectionPos, sectionFlip);
 
     const clippingPlanes = sectionEnabled ? [clipPlaneRef.current] : [];
+    const mode = displayModeRef.current;
     for (const record of partRecordsRef.current) {
       record.mesh.material.clippingPlanes = clippingPlanes;
       record.mesh.material.needsUpdate = true;
       if (record.edges) {
-        record.edges.material.clippingPlanes = clippingPlanes;
-        record.edges.material.needsUpdate = true;
+        const edgeKind = record.mesh.userData.isDeformed ? 'deformed' : mode;
+        const nextEdgeMat = createPartEdgeMaterial(edgeKind, clippingPlanes);
+        if (record.edges.material !== nextEdgeMat) {
+          if (!record.edges.material.userData?.pooled) {
+            record.edges.material.dispose();
+          }
+          record.edges.material = nextEdgeMat;
+        }
       }
     }
 
@@ -1976,6 +2800,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       ? null
       : hoveredTargetRef.current;
     rebuildHighlightGroup(hoverRootRef.current, hoverTarget, 'hover');
+    invalidateRef.current(true);
   }, [sectionEnabled, sectionAxis, sectionFlip, sectionPos, rebuildHighlightGroup]);
 
   // Sync Selection & Hover Highlight Overlays
@@ -1984,6 +2809,257 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const effectiveHover = isEntityInSelection(hoveredTarget, selection) ? null : hoveredTarget;
     rebuildHighlightGroup(hoverRootRef.current, effectiveHover, 'hover');
   }, [selection, hoveredTarget, rebuildHighlightGroup]);
+
+  // Sync Dual-Pass X-Ray Interactive 3D Hole Preview & suppress old amber reticle while active
+  const holePreviewActive = Boolean(holePreview?.active);
+  useEffect(() => {
+    const visual = holeVisualRef.current;
+    if (!visual) return;
+
+    if (!holePreview?.active || sketchPlane) {
+      visual.update(null, null, activeCameraRef.current);
+      visual.root.position.set(0, 0, 0);
+      visual.root.quaternion.identity();
+      lastHoleCamWorldHRef.current = -1;
+      if (holeDraggingRef.current) {
+        holeDraggingRef.current = false;
+        setIsHoleDragging(false);
+        if (controlsRef.current) controlsRef.current.enabled = true;
+      }
+      setIsHoleHandleHovered(false);
+      invalidateRef.current(false);
+      return;
+    }
+
+    const targetRec = partRecordsRef.current.find(
+      (r) => r.part.id === holePreview.partId || r.part.name === holePreview.partName
+    );
+    const targetPart =
+      targetRec?.part ??
+      parts.find((p) => p.id === holePreview.partId || p.name === holePreview.partName) ??
+      null;
+    const cam = activeCameraRef.current;
+    visual.update(holePreview, targetPart, cam);
+
+    if (targetRec) {
+      visual.root.position.copy(targetRec.group.position);
+      visual.root.quaternion.copy(targetRec.group.quaternion);
+      visual.root.updateMatrixWorld(true);
+    } else {
+      visual.root.position.set(0, 0, 0);
+      visual.root.quaternion.identity();
+    }
+
+    if (cam) {
+      _holeEntryVec.set(...holePreview.entryPoint);
+      if (targetRec) _holeEntryVec.applyMatrix4(targetRec.group.matrixWorld);
+      lastHoleCamWorldHRef.current = getCameraWorldHeightAtPoint(cam, _holeEntryVec);
+    }
+
+    invalidateRef.current(false);
+  }, [holePreview, parts, projectionMode, explodeOffsets, motionTransforms, sketchPlane]);
+
+  // Toggle old amber face click reticle off/on whenever Hole Preview enters/exits
+  useEffect(() => {
+    rebuildHighlightGroup(selectionRootRef.current, selectionRef.current, 'selection');
+  }, [holePreviewActive, rebuildHighlightGroup]);
+
+  // Sync Assembly Highlight Overlays ('collision' | 'mate' | 'clearance')
+  useEffect(() => {
+    const root = assemblyHighlightRootRef.current;
+    if (!root) return;
+
+    disposeObject3D(root);
+    root.clear();
+
+    if (!assemblyHighlight || sketchPlane) {
+      invalidateRef.current(false);
+      return;
+    }
+
+    const clippingPlanes = getActiveClippingPlanes();
+
+    const addPartOverlay = (
+      partName: string | undefined,
+      colorHex: number,
+      opacity: number
+    ): THREE.Vector3 | null => {
+      if (!partName) return null;
+      const rec = partRecordsRef.current.find((r) => r.part.name === partName);
+      if (!rec || !rec.group.visible) return null;
+
+      const mat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthTest: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2.2,
+        polygonOffsetUnits: -2.2,
+        clippingPlanes,
+      });
+      const mesh = new THREE.Mesh(rec.mesh.geometry, mat);
+      mesh.userData.sharedGeometry = true;
+      mesh.position.copy(rec.group.position);
+      mesh.quaternion.copy(rec.group.quaternion);
+      mesh.renderOrder = 4;
+      root.add(mesh);
+
+      const bMin = rec.part.bbox.min;
+      const bMax = rec.part.bbox.max;
+      const center = new THREE.Vector3(
+        (bMin[0] + bMax[0]) * 0.5,
+        (bMin[1] + bMax[1]) * 0.5,
+        (bMin[2] + bMax[2]) * 0.5
+      );
+      center.applyQuaternion(rec.group.quaternion).add(rec.group.position);
+      return center;
+    };
+
+    const bbox = bboxRef.current;
+    let witnessRadius = 2.0;
+    if (bbox && !bbox.isEmpty()) {
+      const sz = new THREE.Vector3();
+      bbox.getSize(sz);
+      const diag = sz.length();
+      witnessRadius = THREE.MathUtils.clamp(diag * 0.018, 1.0, 4.5);
+    }
+
+    if (assemblyHighlight.kind === 'collision') {
+      for (const name of assemblyHighlight.partNames) {
+        addPartOverlay(name, 0xf43f5e, 0.28);
+      }
+      if (assemblyHighlight.witnessPoint) {
+        const [wx, wy, wz] = assemblyHighlight.witnessPoint;
+        const sphereGeo = new THREE.SphereGeometry(witnessRadius, 24, 18);
+        const sphereMat = new THREE.MeshBasicMaterial({
+          color: 0xf43f5e,
+          transparent: true,
+          opacity: 0.96,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const sphere = new THREE.Mesh(sphereGeo, sphereMat);
+        sphere.position.set(wx, wy, wz);
+        sphere.renderOrder = 105;
+        root.add(sphere);
+
+        const haloGeo = new THREE.SphereGeometry(witnessRadius * 1.65, 20, 14);
+        const haloMat = new THREE.MeshBasicMaterial({
+          color: 0xfda4af,
+          transparent: true,
+          opacity: 0.32,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const halo = new THREE.Mesh(haloGeo, haloMat);
+        halo.position.set(wx, wy, wz);
+        halo.renderOrder = 104;
+        root.add(halo);
+      }
+    } else if (assemblyHighlight.kind === 'mate') {
+      const movingCenter = addPartOverlay(assemblyHighlight.partNames[0], 0xf59e0b, 0.22);
+      const anchorCenter = addPartOverlay(assemblyHighlight.partNames[1], 0x4f8ef7, 0.22);
+
+      if (movingCenter && anchorCenter) {
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([movingCenter, anchorCenter]);
+        const dist = movingCenter.distanceTo(anchorCenter);
+        const dashSize = Math.max(1.0, Math.min(4.0, dist * 0.06));
+        const lineMat = new THREE.LineDashedMaterial({
+          color: 0xfbbf24,
+          dashSize,
+          gapSize: dashSize * 0.65,
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const dashedLine = new THREE.Line(lineGeo, lineMat);
+        dashedLine.computeLineDistances();
+        dashedLine.renderOrder = 104;
+        root.add(dashedLine);
+
+        const dotRadius = Math.max(0.9, witnessRadius * 0.55);
+        const addEndDot = (pos: THREE.Vector3, col: number) => {
+          const geo = new THREE.SphereGeometry(dotRadius, 16, 12);
+          const mat = new THREE.MeshBasicMaterial({
+            color: col,
+            transparent: true,
+            opacity: 0.95,
+            depthTest: false,
+            depthWrite: false,
+          });
+          const dot = new THREE.Mesh(geo, mat);
+          dot.position.copy(pos);
+          dot.renderOrder = 105;
+          root.add(dot);
+        };
+        addEndDot(movingCenter, 0xf59e0b);
+        addEndDot(anchorCenter, 0x4f8ef7);
+      }
+    } else if (assemblyHighlight.kind === 'clearance') {
+      for (const name of assemblyHighlight.partNames) {
+        addPartOverlay(name, 0x22d3ee, 0.2);
+      }
+      if (assemblyHighlight.witnessPoint && assemblyHighlight.witnessPointB) {
+        const ptA = new THREE.Vector3(...assemblyHighlight.witnessPoint);
+        const ptB = new THREE.Vector3(...assemblyHighlight.witnessPointB);
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([ptA, ptB]);
+        const lineMat = new THREE.LineBasicMaterial({
+          color: 0x22d3ee,
+          transparent: true,
+          opacity: 0.96,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const line = new THREE.Line(lineGeo, lineMat);
+        line.renderOrder = 104;
+        root.add(line);
+
+        const dotRadius = Math.max(0.9, witnessRadius * 0.55);
+        for (const pt of [ptA, ptB]) {
+          const geo = new THREE.SphereGeometry(dotRadius, 16, 12);
+          const mat = new THREE.MeshBasicMaterial({
+            color: 0x67e8f9,
+            transparent: true,
+            opacity: 0.96,
+            depthTest: false,
+            depthWrite: false,
+          });
+          const dot = new THREE.Mesh(geo, mat);
+          dot.position.copy(pt);
+          dot.renderOrder = 105;
+          root.add(dot);
+        }
+      } else if (assemblyHighlight.witnessPoint) {
+        const geo = new THREE.SphereGeometry(witnessRadius * 0.8, 18, 14);
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0x22d3ee,
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const dot = new THREE.Mesh(geo, mat);
+        dot.position.set(...assemblyHighlight.witnessPoint);
+        dot.renderOrder = 105;
+        root.add(dot);
+      }
+    }
+
+    invalidateRef.current(false);
+  }, [
+    assemblyHighlight,
+    parts,
+    hiddenPartNames,
+    explodeOffsets,
+    motionTransforms,
+    sectionEnabled,
+    sketchPlane,
+    getActiveClippingPlanes,
+  ]);
 
   // Handle external cameraCommand prop
   useEffect(() => {
@@ -2185,6 +3261,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     } else {
       visual.clearCircularHighlight();
     }
+    invalidateRef.current(false);
   }, [measurePointA, measurePointB, smartMeasureA, smartMeasureB]);
 
   const measureReadout = useMemo(() => {
@@ -2194,49 +3271,50 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     return null;
   }, [measurePointA, measurePointB]);
 
-  // Apply 60fps rigid-body kinematic transforms directly to Three.js part groups (zero OCCT rebuilds!)
+  // Apply 60fps rigid-body kinematic transforms & GPU explodeOffsets directly to Three.js part groups
+  // (zero CPU mesh copies, zero OCCT rebuilds!)
   useEffect(() => {
     const records = partRecordsRef.current;
     if (!records.length) return;
-    const axisVec = new THREE.Vector3();
-    const pivotVec = new THREE.Vector3();
-    const rotatedPivot = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
 
-    for (const rec of records) {
-      const tf = motionTransforms?.[rec.part.name];
-      if (
-        !tf ||
-        (Math.abs(tf.rotationAngleRad) < 1e-7 &&
-          Math.abs(tf.translation[0]) < 1e-7 &&
-          Math.abs(tf.translation[1]) < 1e-7 &&
-          Math.abs(tf.translation[2]) < 1e-7)
-      ) {
-        rec.group.position.set(0, 0, 0);
-        rec.group.quaternion.identity();
-        continue;
-      }
+    applyPartGroupTransforms();
 
-      axisVec.set(tf.rotationAxis[0], tf.rotationAxis[1], tf.rotationAxis[2]);
-      if (axisVec.lengthSq() < 1e-9) {
-        axisVec.set(0, 0, 1);
+    // Keep static shadow frustum fitted when exploded outward
+    if (keyLightRef.current) {
+      if (explodeOffsets && explodeOffsets.size > 0) {
+        const expBox = new THREE.Box3();
+        const tmpMin = new THREE.Vector3();
+        const tmpMax = new THREE.Vector3();
+        for (const rec of records) {
+          const b = rec.part.bbox;
+          if (!b) continue;
+          const ox = rec.group.position.x;
+          const oy = rec.group.position.y;
+          const oz = rec.group.position.z;
+          tmpMin.set(b.min[0] + ox, b.min[1] + oy, b.min[2] + oz);
+          tmpMax.set(b.max[0] + ox, b.max[1] + oy, b.max[2] + oz);
+          expBox.expandByPoint(tmpMin);
+          expBox.expandByPoint(tmpMax);
+        }
+        updateShadowBounds(keyLightRef.current, expBox.isEmpty() ? bboxRef.current : expBox);
       } else {
-        axisVec.normalize();
+        updateShadowBounds(keyLightRef.current, bboxRef.current);
       }
-      quat.setFromAxisAngle(axisVec, tf.rotationAngleRad);
-
-      // Exact pivot transform: world(v) = R*(v - pivot) + pivot + translation
-      pivotVec.set(tf.pivot[0], tf.pivot[1], tf.pivot[2]);
-      rotatedPivot.copy(pivotVec).applyQuaternion(quat);
-
-      rec.group.quaternion.copy(quat);
-      rec.group.position.set(
-        pivotVec.x - rotatedPivot.x + tf.translation[0],
-        pivotVec.y - rotatedPivot.y + tf.translation[1],
-        pivotVec.z - rotatedPivot.z + tf.translation[2]
-      );
     }
-  }, [motionTransforms, parts]);
+
+    // Re-align active selection/hover overlays with moved/exploded part groups
+    if (selectionRef.current) {
+      rebuildHighlightGroup(selectionRootRef.current, selectionRef.current, 'selection');
+    }
+    if (hoveredTargetRef.current) {
+      const effectiveHover = isEntityInSelection(hoveredTargetRef.current, selectionRef.current)
+        ? null
+        : hoveredTargetRef.current;
+      rebuildHighlightGroup(hoverRootRef.current, effectiveHover, 'hover');
+    }
+
+    invalidateRef.current(true);
+  }, [motionTransforms, explodeOffsets, parts, applyPartGroupTransforms, rebuildHighlightGroup]);
 
   // Apply or clear real-time FEA per-vertex structural stress heatmap colors (zero geometry rebuild!)
   useEffect(() => {
@@ -2282,6 +3360,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         rec.mesh.material.needsUpdate = true;
       }
     }
+    invalidateRef.current(false);
   }, [stressVertexColors, parts]);
 
   // Apply real-time 3D finite-element structural deformation (zero OCCT rebuilds, zero per-frame allocations!)
@@ -2290,8 +3369,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (!records.length) return;
 
     const scale = Number.isFinite(deformationScale) ? deformationScale : 0;
-    const restoredEdgeOpacity =
-      displayMode === 'wireframe' ? 0.92 : displayMode === 'xray' ? 0.58 : 0.88;
+    const clippingPlanes = getActiveClippingPlanes();
+    let anyDeformedOrRestored = false;
 
     for (const rec of records) {
       const basePos = rec.part.positions;
@@ -2302,6 +3381,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       const disp = vertexDisplacementsMm?.[rec.part.name];
       if (disp && disp.length === basePos.length && scale > 1e-4) {
+        anyDeformedOrRestored = true;
         // Detach position & normal buffers once so rec.part.positions / rec.part.normals remain pristine undeformed
         if (posAttr.array === basePos) {
           posAttr = new THREE.BufferAttribute(new Float32Array(basePos), 3);
@@ -2329,13 +3409,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         rec.mesh.geometry.computeBoundingSphere();
         rec.mesh.userData.isDeformed = true;
 
-        // Faintly show undeformed B-Rep reference edges behind bent mesh (ANSYS / SolidWorks style)
+        // Swap to pooled faint reference edge material (never mutate shared pooled material!)
         if (rec.edges) {
-          rec.edges.material.transparent = true;
-          rec.edges.material.opacity = 0.25;
-          rec.edges.material.needsUpdate = true;
+          const deformedMat = createPartEdgeMaterial('deformed', clippingPlanes);
+          if (rec.edges.material !== deformedMat) {
+            if (!rec.edges.material.userData?.pooled) {
+              rec.edges.material.dispose();
+            }
+            rec.edges.material = deformedMat;
+          }
         }
       } else if (rec.mesh.userData.isDeformed) {
+        anyDeformedOrRestored = true;
         const arr = posAttr.array as Float32Array;
         if (arr !== basePos && arr.length === basePos.length) {
           arr.set(basePos);
@@ -2361,18 +3446,28 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         rec.mesh.userData.isDeformed = false;
 
         if (rec.edges) {
-          rec.edges.material.opacity = restoredEdgeOpacity;
-          rec.edges.material.needsUpdate = true;
+          const restoredMat = createPartEdgeMaterial(displayMode, clippingPlanes);
+          if (rec.edges.material !== restoredMat) {
+            if (!rec.edges.material.userData?.pooled) {
+              rec.edges.material.dispose();
+            }
+            rec.edges.material = restoredMat;
+          }
         }
       }
     }
-  }, [vertexDisplacementsMm, deformationScale, parts, displayMode]);
+
+    if (anyDeformedOrRestored) {
+      invalidateRef.current(true);
+    }
+  }, [vertexDisplacementsMm, deformationScale, parts, displayMode, getActiveClippingPlanes]);
 
   // Sync live 3D FEA hexahedral mesh wireframe overlay
   useEffect(() => {
     const femVisuals = femVisualsRef.current;
     if (!femVisuals) return;
     femVisuals.updateFeaMesh(feaMeshEdges, showFeaMesh);
+    invalidateRef.current(false);
   }, [feaMeshEdges, showFeaMesh]);
 
   // Sync 3D FEA load arrows & fixed constraint anchor pins
@@ -2380,6 +3475,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const femVisuals = femVisualsRef.current;
     if (!femVisuals) return;
     femVisuals.updateLoadsAndFixtures(parts, feaVisualSpec);
+    invalidateRef.current(false);
   }, [feaVisualSpec, parts]);
 
   return (
@@ -2403,17 +3499,167 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         style={{
           position: 'absolute',
           inset: 0,
-          cursor: isGizmoDragging
-            ? 'grabbing'
-            : isGizmoHovered
-              ? 'pointer'
-              : sketchPlane || measureActive
-                ? 'crosshair'
-                : isPointerHoveringEntity
-                  ? 'pointer'
-                  : 'grab',
+          cursor:
+            isGizmoDragging || isHoleDragging
+              ? 'grabbing'
+              : isHoleHandleHovered
+                ? 'grab'
+                : holePickingRefEdge || sketchPlane || measureActive
+                  ? 'crosshair'
+                  : isGizmoHovered || isPointerHoveringEntity
+                    ? 'pointer'
+                    : 'grab',
         }}
       />
+
+      {/* Top-Center Floating Interactive Hole Placement HUD Pill */}
+      {holePreview?.active && !gizmoHud?.dragging && !sketchPlane && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 14,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 18,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 14px',
+            borderRadius: 12,
+            background: 'rgba(11, 15, 24, 0.93)',
+            backdropFilter: 'blur(14px)',
+            border: holePickingRefEdge
+              ? '1px solid rgba(56, 189, 248, 0.65)'
+              : '1px solid rgba(244, 63, 94, 0.55)',
+            boxShadow: holePickingRefEdge
+              ? '0 12px 30px rgba(0, 0, 0, 0.5), 0 0 18px rgba(56, 189, 248, 0.22)'
+              : '0 12px 30px rgba(0, 0, 0, 0.5), 0 0 18px rgba(244, 63, 94, 0.22)',
+            color: '#f8fafc',
+            fontSize: 11.5,
+            pointerEvents: 'none',
+            maxWidth: 'calc(100% - 32px)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace',
+                fontWeight: 700,
+                fontSize: 12,
+                color: '#fda4af',
+                letterSpacing: '0.02em',
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: '#f43f5e',
+                  boxShadow: '0 0 10px #f43f5e',
+                }}
+              />
+              HOLE Ø{round2(holePreview.diameterMm)}mm
+            </span>
+
+            <span
+              style={{
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace',
+                fontSize: 11.5,
+                color: '#e2e8f0',
+                fontWeight: 600,
+              }}
+            >
+              U {formatNum(holePreview.offsetU, 1)} · V {formatNum(holePreview.offsetV, 1)} mm
+            </span>
+
+            <span
+              style={{
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace',
+                fontSize: 11,
+                color: '#94a3b8',
+              }}
+            >
+              X {formatNum(holePreview.entryPoint[0], 1)} · Y{' '}
+              {formatNum(holePreview.entryPoint[1], 1)} · Z{' '}
+              {formatNum(holePreview.entryPoint[2], 1)}
+            </span>
+
+            {holePreview.snapKind !== 'none' && (
+              <span
+                style={{
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  background:
+                    holePreview.snapKind === 'grid'
+                      ? 'rgba(148, 163, 184, 0.16)'
+                      : 'rgba(34, 211, 238, 0.18)',
+                  border:
+                    holePreview.snapKind === 'grid'
+                      ? '1px solid rgba(148, 163, 184, 0.3)'
+                      : '1px solid rgba(34, 211, 238, 0.45)',
+                  color: holePreview.snapKind === 'grid' ? '#cbd5e1' : '#67e8f9',
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                }}
+              >
+                {holePreview.snapLabel ??
+                  (holePreview.snapKind === 'concentric'
+                    ? 'Concentric'
+                    : holePreview.snapKind === 'face-center'
+                      ? 'Face Center'
+                      : holePreview.snapKind === 'midpoint'
+                        ? 'Midpoint'
+                        : 'Grid')}
+              </span>
+            )}
+
+            {holePreview.refEdges &&
+              holePreview.refEdges.length > 0 &&
+              holePreview.refEdges.map((re, idx) => (
+                <span
+                  key={`hole-ref-${re.edgeIndex}-${idx}`}
+                  style={{
+                    padding: '2px 7px',
+                    borderRadius: 999,
+                    background: 'rgba(56, 189, 248, 0.18)',
+                    border: '1px solid rgba(56, 189, 248, 0.45)',
+                    color: '#7dd3fc',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                  }}
+                >
+                  d{idx + 1} {formatNum(re.distanceMm, 1)}mm
+                </span>
+              ))}
+          </div>
+
+          <div
+            style={{
+              fontSize: 10.5,
+              fontWeight: 500,
+              color: holePickingRefEdge ? '#7dd3fc' : '#94a3b8',
+            }}
+          >
+            {holePickingRefEdge
+              ? 'Click an edge on this face to add distance ref'
+              : 'Drag center or click face · Shift = 0.1mm'}
+          </div>
+        </div>
+      )}
 
       {/* Top-Center Live 3D Gizmo Delta Readout Pill */}
       {gizmoHud && gizmoHud.dragging && (
@@ -2491,7 +3737,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       )}
 
       {/* Top-Center Live Smart Measure 2.0 HUD Card */}
-      {(measureActive || measureReadout || measurePointA) && !gizmoHud?.dragging && (
+      {(measureActive || measureReadout || measurePointA) &&
+        !gizmoHud?.dragging &&
+        !holePreview?.active && (
         <div
           style={{
             position: 'absolute',
@@ -3320,15 +4568,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               textTransform: 'uppercase',
             }}
           >
-            {readoutState.target.kind === 'edge'
-              ? readoutState.target.isChain
-                ? 'TANGENT LOOP'
-                : (readoutState.target.extraEdges?.length ?? 0) > 0
-                  ? 'MULTI-EDGE'
-                  : formatGeomType(readoutState.target.edge?.geomType ?? 'EDGE')
-              : (readoutState.target.extraFaces?.length ?? 0) > 0
-                ? 'MULTI-FACE'
-                : formatGeomType(readoutState.target.face?.geomType ?? 'FACE')}
+            {readoutState.target.kind === 'part'
+              ? 'SOLID PART'
+              : readoutState.target.kind === 'edge'
+                ? readoutState.target.isChain
+                  ? 'TANGENT LOOP'
+                  : (readoutState.target.extraEdges?.length ?? 0) > 0
+                    ? 'MULTI-EDGE'
+                    : formatGeomType(readoutState.target.edge?.geomType ?? 'EDGE')
+                : (readoutState.target.extraFaces?.length ?? 0) > 0
+                  ? 'MULTI-FACE'
+                  : formatGeomType(readoutState.target.face?.geomType ?? 'FACE')}
           </span>
 
           {/* Physical Measurement */}

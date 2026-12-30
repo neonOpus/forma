@@ -305,15 +305,57 @@ describe('generateSketchCode — cardinal planes, arbitrary 3D faces, and finish
     expect(cutRes.expression).toContain('u_axis: ');
     expectParsesCleanly(`part bracket = box(50mm, 40mm, 20mm)\n  |> cut(${cutRes.expression})`);
 
-    // Also verify XY ground cut negates depth
+    // Also verify cardinal origin planes preserve pocket: true for cut operations
     const xyCut = generateSketchCode(
       makeSession([{ id: 'r1', kind: 'rect', cx: 0, cy: 0, w: 20, h: 20 }], XY_GROUND_PLANE),
       'cut',
       10
     );
-    expect(xyCut.expression).toBe('rect(w: 20mm, h: 20mm) |> extrude(h: -10mm)');
+    expect(xyCut.expression).toBe('rect(w: 20mm, h: 20mm) |> extrude(h: -10mm, pocket: true)');
     expect(xyCut.isCut).toBe(true);
     expectParsesCleanly(`part base = box(40mm, 40mm, 12mm)\n  |> cut(${xyCut.expression})`);
+
+    const xzCut = generateSketchCode(
+      makeSession([{ id: 'r1', kind: 'rect', cx: 0, cy: 0, w: 12, h: 12 }], XZ_FRONT_PLANE),
+      'cut',
+      6
+    );
+    expect(xzCut.expression).toBe('rect(w: 12mm, h: 12mm) |> extrude(h: -6mm, plane: XZ, pocket: true)');
+    expectParsesCleanly(`part base = box(40mm, 40mm, 12mm)\n  |> cut(${xzCut.expression})`);
+
+    const yzCut = generateSketchCode(
+      makeSession([{ id: 'c1', kind: 'circle', cx: 0, cy: 0, r: 4 }], YZ_RIGHT_PLANE),
+      'cut',
+      5
+    );
+    expect(yzCut.expression).toBe('circle(d: 8mm) |> extrude(h: -5mm, plane: YZ, pocket: true)');
+    expectParsesCleanly(`part base = box(40mm, 40mm, 12mm)\n  |> cut(${yzCut.expression})`);
+  });
+
+  it('produces an exact right-handed orthonormal basis on gently sloped faces (0.9 < |nz| < 1.0)', () => {
+    const slopedNormals: [number, number, number][] = [
+      [0.2588, 0, 0.9659], // 15° ramp
+      [0.15, -0.2, 0.9682], // compound gentle slope (+Z)
+      [0.18, 0.12, -0.9763], // gently sloped underside (-Z)
+    ];
+
+    for (const rawN of slopedNormals) {
+      const plane = createPlaneFromFace([10, 20, 5], rawN, 'sloped_face');
+      const [nx, ny, nz] = plane.normal;
+      const [ux, uy, uz] = plane.uAxis;
+      const [vx, vy, vz] = plane.vAxis;
+
+      expect(Math.hypot(nx, ny, nz)).toBeCloseTo(1, 6);
+      expect(Math.hypot(ux, uy, uz)).toBeCloseTo(1, 6);
+      expect(Math.hypot(vx, vy, vz)).toBeCloseTo(1, 6);
+      expect(ux * nx + uy * ny + uz * nz).toBeCloseTo(0, 6);
+      expect(vx * nx + vy * ny + vz * nz).toBeCloseTo(0, 6);
+      expect(ux * vx + uy * vy + uz * vz).toBeCloseTo(0, 6);
+      // Right-handed: u × v === normal
+      expect(uy * vz - uz * vy).toBeCloseTo(nx, 6);
+      expect(uz * vx - ux * vz).toBeCloseTo(ny, 6);
+      expect(ux * vy - uy * vx).toBeCloseTo(nz, 6);
+    }
   });
 
   it('omits targetPartName for new-part even when sketching on an existing part face', () => {
@@ -539,7 +581,51 @@ describe('Pro 2D Sketcher — polygons, splines, 3-pt arcs, construction geometr
     expect(onlyConstruction.expression).toBe('');
   });
 
-  it('emits valid Forma revolve(...) syntax for 360deg default and custom angles', () => {
+  it('chains connected 3-point arcs and open lines into closed polyline contours (including nested holes)', () => {
+    // 1. D-shape arch: 3-segment open polyline + 3-point arc closing the top
+    const archShapes: SketchShape[] = [
+      {
+        id: 'walls',
+        kind: 'polyline',
+        points: [
+          [20, 15],
+          [20, 0],
+          [0, 0],
+          [0, 15],
+        ],
+        closed: false,
+      },
+      {
+        id: 'top_arc',
+        kind: 'arc',
+        start: [0, 15],
+        mid: [10, 25],
+        end: [20, 15],
+      },
+    ];
+
+    const validArch = getValidSketchShapes(archShapes);
+    expect(validArch).toHaveLength(1);
+    expect(validArch[0].kind).toBe('polyline');
+
+    const archCode = generateSketchCode(makeSession(archShapes), 'new-part', 10);
+    expect(archCode.expression).toContain('polyline([[');
+    expect(archCode.expression).toContain('|> extrude(h: 10mm)');
+    expectParsesCleanly(`part arch = ${archCode.expression}`);
+
+    // 2. Two connected 3-point arcs forming a closed lens (even with reversed second arc) + nested circular hole
+    const lensShapes: SketchShape[] = [
+      { id: 'arc_top', kind: 'arc', start: [0, 0], mid: [15, 10], end: [30, 0] },
+      { id: 'arc_bot', kind: 'arc', start: [0, 0], mid: [15, -10], end: [30, 0] },
+      { id: 'hole', kind: 'circle', cx: 15, cy: 0, r: 3 },
+    ];
+    const lensCode = generateSketchCode(makeSession(lensShapes), 'new-part', 8);
+    expect(lensCode.expression).toContain('polyline([[');
+    expect(lensCode.expression).toContain('|> cut(circle(d: 6mm, x: 15mm) |> extrude(h: 10mm) |> translate(z: -1mm))');
+    expectParsesCleanly(`part lens = ${lensCode.expression}`);
+  });
+
+  it('emits valid plane-aware Forma revolve(...) syntax across XZ, XY, YZ, and 3D face planes', () => {
     const profileRect: SketchShape = {
       id: 'rev_r',
       kind: 'rect',
@@ -549,41 +635,64 @@ describe('Pro 2D Sketcher — polygons, splines, 3-pt arcs, construction geometr
       h: 20,
     };
 
-    const full = generateSketchCode(makeSession([profileRect]), 'revolve', 12);
-    expect(full.expression).toBe(
+    // Default XZ plane omits on_plane(...)
+    const fullXZ = generateSketchCode(makeSession([profileRect], XZ_FRONT_PLANE), 'revolve', 12);
+    expect(fullXZ.expression).toBe(
       'rect(w: 8mm, h: 20mm, x: 15mm, y: 10mm) |> revolve(angle: 360deg)'
     );
-    expect(full.partBaseName).toBe('revolved_part');
-    expect(full.isCut).toBe(false);
-    expect(full.targetPartName).toBeUndefined();
-    expectParsesCleanly(`part ${full.partBaseName} = ${full.expression}`);
+    expect(fullXZ.partBaseName).toBe('revolved_part');
+    expect(fullXZ.isCut).toBe(false);
+    expect(fullXZ.targetPartName).toBeUndefined();
+    expectParsesCleanly(`part ${fullXZ.partBaseName} = ${fullXZ.expression}`);
 
-    const half = generateSketchCode(makeSession([profileRect]), 'revolve', 12, {
+    const halfXZ = generateSketchCode(makeSession([profileRect], XZ_FRONT_PLANE), 'revolve', 12, {
       revolveAngleDeg: 180,
     });
-    expect(half.expression).toBe(
+    expect(halfXZ.expression).toBe(
       'rect(w: 8mm, h: 20mm, x: 15mm, y: 10mm) |> revolve(angle: 180deg)'
     );
-    expectParsesCleanly(`part ${half.partBaseName} = ${half.expression}`);
+    expectParsesCleanly(`part ${halfXZ.partBaseName} = ${halfXZ.expression}`);
+
+    // XY plane emits on_plane(XY) with in-plane axis: Y
+    const fullXY = generateSketchCode(makeSession([profileRect], XY_GROUND_PLANE), 'revolve', 12);
+    expect(fullXY.expression).toBe(
+      'rect(w: 8mm, h: 20mm, x: 15mm, y: 10mm) |> on_plane(XY) |> revolve(angle: 360deg, axis: Y)'
+    );
+    expectParsesCleanly(`part ${fullXY.partBaseName} = ${fullXY.expression}`);
+
+    // YZ plane emits on_plane(YZ) (vAxis is Z -> default axis)
+    const fullYZ = generateSketchCode(makeSession([profileRect], YZ_RIGHT_PLANE), 'revolve', 12);
+    expect(fullYZ.expression).toBe(
+      'rect(w: 8mm, h: 20mm, x: 15mm, y: 10mm) |> on_plane(YZ) |> revolve(angle: 360deg)'
+    );
+    expectParsesCleanly(`part ${fullYZ.partBaseName} = ${fullYZ.expression}`);
+
+    // Arbitrary 3D face plane emits on_plane(origin, normal, u_axis)
+    const facePlane = createPlaneFromFace([0, 0, 12], [0, 0, 1], 'top_face');
+    const faceRev = generateSketchCode(makeSession([profileRect], facePlane), 'revolve', 12);
+    expect(faceRev.expression).toBe(
+      'rect(w: 8mm, h: 20mm, x: 15mm, y: 10mm) |> on_plane(origin: [0mm, 0mm, 12mm], normal: [0, 0, 1], u_axis: [1, 0, 0]) |> revolve(angle: 360deg, axis: Y)'
+    );
+    expectParsesCleanly(`part ${faceRev.partBaseName} = ${faceRev.expression}`);
 
     // Clamps out-of-range angles safely to [5, 360]
-    const clampedLow = generateSketchCode(makeSession([profileRect]), 'revolve', 12, {
+    const clampedLow = generateSketchCode(makeSession([profileRect], XZ_FRONT_PLANE), 'revolve', 12, {
       revolveAngleDeg: 1,
     });
     expect(clampedLow.expression).toContain('revolve(angle: 5deg)');
-    const clampedHigh = generateSketchCode(makeSession([profileRect]), 'revolve', 12, {
+    const clampedHigh = generateSketchCode(makeSession([profileRect], XZ_FRONT_PLANE), 'revolve', 12, {
       revolveAngleDeg: 720,
     });
     expect(clampedHigh.expression).toContain('revolve(angle: 360deg)');
   });
 
-  it('unions multiple valid profiles in revolve mode while skipping construction geometry', () => {
+  it('unions multiple disjoint profiles and subtracts nested inner holes cleanly in revolve mode', () => {
     const shapes: SketchShape[] = [
       { id: 'guide', kind: 'rect', cx: 0, cy: 0, w: 50, h: 50, construction: true },
       { id: 'hub', kind: 'rect', cx: 12, cy: 10, w: 6, h: 20 },
       { id: 'rim', kind: 'polygon', cx: 26, cy: 10, r: 5, sides: 6 },
     ];
-    const res = generateSketchCode(makeSession(shapes), 'revolve', 10, {
+    const res = generateSketchCode(makeSession(shapes, XZ_FRONT_PLANE), 'revolve', 10, {
       revolveAngleDeg: 270,
     });
     expect(res.expression).toBe(
@@ -593,6 +702,19 @@ describe('Pro 2D Sketcher — polygons, splines, 3-pt arcs, construction geometr
       ].join('\n')
     );
     expectParsesCleanly(`part ${res.partBaseName} = ${res.expression}`);
+
+    // Nested inner circular hole inside outer profile is subtracted cleanly before revolving
+    const hollowShapes: SketchShape[] = [
+      { id: 'hole', kind: 'circle', cx: 20, cy: 10, r: 3 },
+      { id: 'outer', kind: 'rect', cx: 20, cy: 10, w: 16, h: 20 },
+    ];
+    const hollowRes = generateSketchCode(makeSession(hollowShapes, XZ_FRONT_PLANE), 'revolve', 10, {
+      revolveAngleDeg: 180,
+    });
+    expect(hollowRes.expression).toBe(
+      'rect(w: 16mm, h: 20mm, x: 20mm, y: 10mm) |> cut(circle(d: 6mm, x: 20mm, y: 10mm)) |> revolve(angle: 180deg)'
+    );
+    expectParsesCleanly(`part ${hollowRes.partBaseName} = ${hollowRes.expression}`);
   });
 
   it('offsets polygon, spline, and arc shapes cleanly outward and inward', () => {

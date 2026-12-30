@@ -42,6 +42,8 @@ export interface TessellatedPart {
   opacity: number;
   /** Optional physical engineering material ID (e.g. 'al6061', 'steel304', 'acrylic') */
   material?: string;
+  /** Deterministic content hash for O(1) delta transfer and Viewport3D diffing */
+  contentHash?: string;
   /** Flat Float32Array positions [x,y,z,...] */
   positions: Float32Array;
   /** Flat Float32Array normals [nx,ny,nz,...] */
@@ -62,6 +64,18 @@ export interface TessellatedPart {
   span?: Span;
 }
 
+export interface UnchangedPartStub {
+  id: string;
+  name: string;
+  contentHash: string;
+  unchanged: true;
+  span?: Span;
+}
+
+export type WorkerBuildPart = TessellatedPart | UnchangedPartStub;
+
+export type EvaluateLod = 'draft' | 'fine';
+
 export interface BuildStats {
   parseMs: number;
   evalMs: number;
@@ -79,11 +93,24 @@ export interface EvaluateOptions {
   importedAssets?: Record<string, string>;
   /** Enable/disable incremental build caching (defaults to true) */
   useCache?: boolean;
+  /** Tessellation level of detail ('draft' for fast interactive scrubbing, 'fine' default) */
+  lod?: EvaluateLod;
+  /** Skip mesh tessellation (e.g. for STEP/STL export where only raw B-Rep shapes are needed) */
+  skipTessellation?: boolean;
 }
 
 export interface BuildResult {
   requestId: number;
   parts: TessellatedPart[];
+  diagnostics: Diagnostic[];
+  stats: BuildStats;
+  /** True when a queued build was coalesced/superseded by a newer build before running */
+  superseded?: boolean;
+}
+
+export interface WorkerBuildResult {
+  requestId: number;
+  parts: WorkerBuildPart[];
   diagnostics: Diagnostic[];
   stats: BuildStats;
 }
@@ -105,6 +132,14 @@ export type WorkerRequest =
       requestId: number;
       source: string;
       importedAssets?: Record<string, string>;
+      lod?: EvaluateLod;
+    }
+  | {
+      type: 'verifyBuild';
+      verifyRequestId: number;
+      source: string;
+      importedAssets?: Record<string, string>;
+      lod?: EvaluateLod;
     }
   | {
       type: 'export';
@@ -118,6 +153,7 @@ export type WorkerRequest =
 export type WorkerResponse =
   | { type: 'ready'; kernelName: string; initMs: number }
   | { type: 'status'; message: string }
-  | { type: 'buildResult'; result: BuildResult }
+  | { type: 'buildResult'; result: WorkerBuildResult }
+  | { type: 'verifyBuildResult'; verifyRequestId: number; result: BuildResult }
   | { type: 'exportResult'; result: ExportResult }
-  | { type: 'error'; message: string; requestId?: number };
+  | { type: 'error'; message: string; requestId?: number; verifyRequestId?: number };

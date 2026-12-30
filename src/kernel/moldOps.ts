@@ -144,38 +144,101 @@ function getRawShapeBBox(shape: {
   }
 }
 
-function getTightShapeBBox(shape: Shape3D): BBox3D {
-  const fallback = getRawShapeBBox(shape);
+function getTightShapeBBox(shape: {
+  wrapped: unknown;
+  boundingBox: { bounds: [[number, number, number], [number, number, number]]; delete(): void };
+}): BBox3D {
+  const oc = getOC();
+  const bb = new oc.Bnd_Box_1();
+  let pMin: ReturnType<typeof bb.CornerMin> | null = null;
+  let pMax: ReturnType<typeof bb.CornerMax> | null = null;
   try {
-    const mesh = shape.mesh({ tolerance: 0.1, angularTolerance: 0.25 });
-    const verts = mesh.vertices;
-    if (verts.length < 3) return fallback;
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-    for (let i = 0; i < verts.length; i += 3) {
-      const x = verts[i];
-      const y = verts[i + 1];
-      const z = verts[i + 2];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
+    oc.BRepBndLib.AddOptimal(
+      shape.wrapped as Parameters<typeof oc.BRepBndLib.AddOptimal>[0],
+      bb,
+      false,
+      false
+    );
+    if (!bb.IsVoid()) {
+      pMin = bb.CornerMin();
+      pMax = bb.CornerMax();
+      const min: [number, number, number] = [pMin.X(), pMin.Y(), pMin.Z()];
+      const max: [number, number, number] = [pMax.X(), pMax.Y(), pMax.Z()];
+      if (
+        Number.isFinite(min[0]) &&
+        Number.isFinite(min[1]) &&
+        Number.isFinite(min[2]) &&
+        Number.isFinite(max[0]) &&
+        Number.isFinite(max[1]) &&
+        Number.isFinite(max[2])
+      ) {
+        return {
+          min,
+          max,
+          size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+        };
+      }
     }
-    if (!Number.isFinite(minX)) return fallback;
-    return {
-      min: [minX, minY, minZ],
-      max: [maxX, maxY, maxZ],
-      size: [maxX - minX, maxY - minY, maxZ - minZ],
-    };
   } catch {
-    return fallback;
+    // Fall back to shape.boundingBox below
+  } finally {
+    safeDelete(pMax);
+    safeDelete(pMin);
+    safeDelete(bb);
   }
+  return getRawShapeBBox(shape);
+}
+
+/**
+ * Extracts exact topological vertex points (plus AddOptimal AABB corners of any non-planar
+ * faces) without running BRepMesh triangulation, for O(V) convex hull wall testing.
+ */
+function extractHullSamplePoints(shape: Shape3D, summaries?: FaceSummary[]): number[] {
+  const oc = getOC();
+  const pts: number[] = [];
+  const exp = new oc.TopExp_Explorer_2(
+    shape.wrapped,
+    oc.TopAbs_ShapeEnum.TopAbs_VERTEX as unknown as Parameters<
+      typeof oc.TopExp_Explorer_2.prototype.Init
+    >[1],
+    oc.TopAbs_ShapeEnum.TopAbs_SHAPE as unknown as Parameters<
+      typeof oc.TopExp_Explorer_2.prototype.Init
+    >[2]
+  );
+  try {
+    while (exp.More()) {
+      const cur = exp.Current();
+      let vtx: ReturnType<typeof oc.TopoDS.Vertex_1> | null = null;
+      let pnt: ReturnType<typeof oc.BRep_Tool.Pnt> | null = null;
+      try {
+        vtx = oc.TopoDS.Vertex_1(cur);
+        pnt = oc.BRep_Tool.Pnt(vtx);
+        pts.push(pnt.X(), pnt.Y(), pnt.Z());
+      } finally {
+        safeDelete(pnt);
+        safeDelete(vtx);
+        safeDelete(cur);
+      }
+      exp.Next();
+    }
+  } finally {
+    safeDelete(exp);
+  }
+
+  if (summaries) {
+    for (const s of summaries) {
+      if (s.geomType === 'PLANE' || s.geomType === 'PLAN') continue;
+      const fb = getTightShapeBBox(s.face);
+      const [x0, y0, z0] = fb.min;
+      const [x1, y1, z1] = fb.max;
+      pts.push(
+        x0, y0, z0, x1, y0, z0, x0, y1, z0, x1, y1, z0,
+        x0, y0, z1, x1, y0, z1, x0, y1, z1, x1, y1, z1
+      );
+    }
+  }
+
+  return pts;
 }
 
 function isValidSolidWithVolume(shape: Shape3D | null | undefined): boolean {
@@ -823,12 +886,14 @@ function draftAlongCanonicalZ(
       for (const w of innerWires) safeDelete(w);
 
       if (!hasHoles) {
-        const mesh = workShape.mesh({ tolerance: 0.1, angularTolerance: 0.25 });
+        const hullVerts = extractHullSamplePoints(workShape);
         const hullTol = Math.max(0.05, maxDim * 1e-3);
-        const allConvexHull = sideWalls.every((s) => {
-          const hn = normalizeVec3([s.normal[0], s.normal[1], 0]);
-          return isGlobalHullWall(mesh.vertices, s.center, hn, hullTol);
-        });
+        const allConvexHull =
+          hullVerts.length >= 3 &&
+          sideWalls.every((s) => {
+            const hn = normalizeVec3([s.normal[0], s.normal[1], 0]);
+            return isGlobalHullWall(hullVerts, s.center, hn, hullTol);
+          });
 
         if (allConvexHull) {
           const extent = maxDim * 4 + 20;
@@ -880,16 +945,19 @@ function draftAlongCanonicalZ(
         // Draft any vertical through-holes (inner walls move into material = wider at top for +angle)
         for (const inner of baseInners) {
           const holePad = 0.5;
-          const holeDeltaBot = -deltaBottom + holePad * tanA;
-          const holeDeltaTop = -deltaTop - holePad * tanA;
+          // At z = minZ - holePad: deltaHole = ((minZ - holePad) - neutralZ) * tanA = -deltaBottom - holePad * tanA
+          // At z = maxZ + holePad: deltaHole = ((maxZ + holePad) - neutralZ) * tanA = -deltaTop + holePad * tanA
+          // offsetHorizontalWire(wire, signedDelta): signedDelta > 0 expands enclosed area, < 0 shrinks it
+          const holeDeltaBot = -deltaBottom - holePad * tanA;
+          const holeDeltaTop = -deltaTop + holePad * tanA;
           let holeBotBase: Wire | null = null;
           let holeTopBase: Wire | null = null;
           let holeBot: Wire | null = null;
           let holeTop: Wire | null = null;
           let holeCutter: Shape3D | null = null;
           try {
-            holeBotBase = offsetHorizontalWire(inner, -holeDeltaBot);
-            holeTopBase = offsetHorizontalWire(inner, -holeDeltaTop);
+            holeBotBase = offsetHorizontalWire(inner, holeDeltaBot);
+            holeTopBase = offsetHorizontalWire(inner, holeDeltaTop);
             holeBot = holeBotBase.clone().translate(0, 0, -holePad);
             holeTop = holeTopBase.clone().translate(0, 0, height + holePad);
             holeCutter = loftTwoWiresRuled(holeBot, holeTop);
@@ -942,7 +1010,7 @@ function draftAlongCanonicalZ(
       );
     }
 
-    const mesh = workShape.mesh({ tolerance: 0.1, angularTolerance: 0.25 });
+    const hullVerts = extractHullSamplePoints(workShape, summaries);
     const hullTol = Math.max(0.05, maxDim * 1e-3);
     const extent = maxDim * 4 + 20;
     const maxShift = Math.max(0, (maxZ - neutralZ) * tanA);
@@ -975,7 +1043,9 @@ function draftAlongCanonicalZ(
         const hn = normalizeVec3([wall.normal[0], wall.normal[1], 0]);
         const pN: [number, number, number] = [wall.center[0], wall.center[1], neutralZ];
         const isHull =
-          neutralZ <= minZ + 1e-4 && isGlobalHullWall(mesh.vertices, wall.center, hn, hullTol);
+          neutralZ <= minZ + 1e-4 &&
+          hullVerts.length >= 3 &&
+          isGlobalHullWall(hullVerts, wall.center, hn, hullTol);
 
         let cutter: Shape3D | null = null;
         try {

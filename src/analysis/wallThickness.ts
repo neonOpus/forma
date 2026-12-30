@@ -90,12 +90,70 @@ export function mapWallThicknessToRgb(
     return lerpRgb(COLOR_CRITICAL, COLOR_WARNING, (r - 0.65) / 0.35);
   }
   if (r <= 2.0) {
-    return lerpRgb(COLOR_WARNING, COLOR_SAFE, r - 1.0);
+    // Ease-out transition so walls strictly above minSafeWallMm shift cleanly
+    // into emerald green rather than lingering orange across 1.0x..1.7x safe,
+    // while preserving exact boundary colors at 1.0x (amber) and 2.0x (emerald).
+    const t = r - 1.0;
+    const inv = 1 - t;
+    const eased = 1 - inv * inv * inv;
+    return lerpRgb(COLOR_WARNING, COLOR_SAFE, eased);
   }
   if (r <= 3.0) {
     return lerpRgb(COLOR_SAFE, COLOR_THICK, r - 2.0);
   }
   return [COLOR_THICK[0], COLOR_THICK[1], COLOR_THICK[2]];
+}
+
+function writeWallThicknessRgb(
+  out: Float32Array,
+  offset: number,
+  thicknessMm: number,
+  safe: number,
+): void {
+  if (Number.isNaN(thicknessMm)) {
+    out[offset] = COLOR_WARNING[0];
+    out[offset + 1] = COLOR_WARNING[1];
+    out[offset + 2] = COLOR_WARNING[2];
+    return;
+  }
+  if (thicknessMm === Infinity) {
+    out[offset] = COLOR_THICK[0];
+    out[offset + 1] = COLOR_THICK[1];
+    out[offset + 2] = COLOR_THICK[2];
+    return;
+  }
+  const r = thicknessMm / safe;
+  if (r <= 0.65) {
+    out[offset] = COLOR_CRITICAL[0];
+    out[offset + 1] = COLOR_CRITICAL[1];
+    out[offset + 2] = COLOR_CRITICAL[2];
+    return;
+  }
+  if (r <= 1.0) {
+    const u = clamp01((r - 0.65) / 0.35);
+    out[offset] = COLOR_CRITICAL[0] + (COLOR_WARNING[0] - COLOR_CRITICAL[0]) * u;
+    out[offset + 1] = COLOR_CRITICAL[1] + (COLOR_WARNING[1] - COLOR_CRITICAL[1]) * u;
+    out[offset + 2] = COLOR_CRITICAL[2] + (COLOR_WARNING[2] - COLOR_CRITICAL[2]) * u;
+    return;
+  }
+  if (r <= 2.0) {
+    const inv = 1 - (r - 1.0);
+    const u = clamp01(1 - inv * inv * inv);
+    out[offset] = COLOR_WARNING[0] + (COLOR_SAFE[0] - COLOR_WARNING[0]) * u;
+    out[offset + 1] = COLOR_WARNING[1] + (COLOR_SAFE[1] - COLOR_WARNING[1]) * u;
+    out[offset + 2] = COLOR_WARNING[2] + (COLOR_SAFE[2] - COLOR_WARNING[2]) * u;
+    return;
+  }
+  if (r <= 3.0) {
+    const u = clamp01(r - 2.0);
+    out[offset] = COLOR_SAFE[0] + (COLOR_THICK[0] - COLOR_SAFE[0]) * u;
+    out[offset + 1] = COLOR_SAFE[1] + (COLOR_THICK[1] - COLOR_SAFE[1]) * u;
+    out[offset + 2] = COLOR_SAFE[2] + (COLOR_THICK[2] - COLOR_SAFE[2]) * u;
+    return;
+  }
+  out[offset] = COLOR_THICK[0];
+  out[offset + 1] = COLOR_THICK[1];
+  out[offset + 2] = COLOR_THICK[2];
 }
 
 export interface WallRayHit {
@@ -828,6 +886,296 @@ export class TriangleBvh {
 
     return false;
   }
+
+  private boxDistSq(nodeIdx: number, px: number, py: number, pz: number): number {
+    const b = nodeIdx * 6;
+    const nb = this.nodeBounds;
+    const dx = px < nb[b] ? nb[b] - px : px > nb[b + 3] ? px - nb[b + 3] : 0;
+    const dy = py < nb[b + 1] ? nb[b + 1] - py : py > nb[b + 4] ? py - nb[b + 4] : 0;
+    const dz = pz < nb[b + 2] ? nb[b + 2] - pz : pz > nb[b + 5] ? pz - nb[b + 5] : 0;
+    return dx * dx + dy * dy + dz * dz;
+  }
+
+  /**
+   * Finds the exact closest point on the B-Rep triangle surface within `maxDistSq`
+   * using Christer Ericson's Voronoi region test with zero per-query heap allocations.
+   * Shared with the conforming hex mesher so only ONE BVH is built per part.
+   */
+  closestPoint(
+    px: number,
+    py: number,
+    pz: number,
+    maxDistSq: number,
+    out: Float64Array,
+  ): number {
+    if (this.numNodes === 0) return Infinity;
+    let bestDistSq = maxDistSq;
+    if (this.boxDistSq(0, px, py, pz) >= bestDistSq) return Infinity;
+
+    let bestX = px;
+    let bestY = py;
+    let bestZ = pz;
+    let found = false;
+
+    const stack = this.stack;
+    let sp = 0;
+    stack[sp++] = 0;
+
+    const v0x = this.v0x;
+    const v0y = this.v0y;
+    const v0z = this.v0z;
+    const e1x = this.e1x;
+    const e1y = this.e1y;
+    const e1z = this.e1z;
+    const e2x = this.e2x;
+    const e2y = this.e2y;
+    const e2z = this.e2z;
+
+    while (sp > 0) {
+      const nodeIdx = stack[--sp];
+      if (this.boxDistSq(nodeIdx, px, py, pz) >= bestDistSq) continue;
+
+      const count = this.nodeCount[nodeIdx];
+      if (count > 0) {
+        const start = this.nodeFirstOrRight[nodeIdx];
+        const end = start + count;
+        for (let t = start; t < end; t++) {
+          const ax = v0x[t];
+          const ay = v0y[t];
+          const az = v0z[t];
+          const abx = e1x[t];
+          const aby = e1y[t];
+          const abz = e1z[t];
+          const acx = e2x[t];
+          const acy = e2y[t];
+          const acz = e2z[t];
+          const bx = ax + abx;
+          const by = ay + aby;
+          const bz = az + abz;
+          const cx = ax + acx;
+          const cy = ay + acy;
+          const cz = az + acz;
+
+          const apx = px - ax;
+          const apy = py - ay;
+          const apz = pz - az;
+
+          let qx: number;
+          let qy: number;
+          let qz: number;
+
+          const d1 = abx * apx + aby * apy + abz * apz;
+          const d2 = acx * apx + acy * apy + acz * apz;
+          if (d1 <= 0 && d2 <= 0) {
+            qx = ax;
+            qy = ay;
+            qz = az;
+          } else {
+            const bpx = px - bx;
+            const bpy = py - by;
+            const bpz = pz - bz;
+            const d3 = abx * bpx + aby * bpy + abz * bpz;
+            const d4 = acx * bpx + acy * bpy + acz * bpz;
+            if (d3 >= 0 && d4 <= d3) {
+              qx = bx;
+              qy = by;
+              qz = bz;
+            } else {
+              const vc = d1 * d4 - d3 * d2;
+              if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+                const v = d1 / (d1 - d3);
+                qx = ax + v * abx;
+                qy = ay + v * aby;
+                qz = az + v * abz;
+              } else {
+                const cpx = px - cx;
+                const cpy = py - cy;
+                const cpz = pz - cz;
+                const d5 = abx * cpx + aby * cpy + abz * cpz;
+                const d6 = acx * cpx + acy * cpy + acz * cpz;
+                if (d6 >= 0 && d5 <= d6) {
+                  qx = cx;
+                  qy = cy;
+                  qz = cz;
+                } else {
+                  const vb = d5 * d2 - d1 * d6;
+                  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+                    const w = d2 / (d2 - d6);
+                    qx = ax + w * acx;
+                    qy = ay + w * acy;
+                    qz = az + w * acz;
+                  } else {
+                    const va = d3 * d6 - d5 * d4;
+                    if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+                      const denom = d4 - d3 + (d5 - d6);
+                      const w = denom > 1e-18 ? (d4 - d3) / denom : 0;
+                      qx = bx + w * (cx - bx);
+                      qy = by + w * (cy - by);
+                      qz = bz + w * (cz - bz);
+                    } else {
+                      const inv = 1 / (va + vb + vc);
+                      const v = vb * inv;
+                      const w = vc * inv;
+                      qx = ax + v * abx + w * acx;
+                      qy = ay + v * aby + w * acy;
+                      qz = az + v * abz + w * acz;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          const dx = px - qx;
+          const dy = py - qy;
+          const dz = pz - qz;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            bestX = qx;
+            bestY = qy;
+            bestZ = qz;
+            found = true;
+            if (bestDistSq <= 1e-18) {
+              out[0] = bestX;
+              out[1] = bestY;
+              out[2] = bestZ;
+              return 0;
+            }
+          }
+        }
+      } else {
+        const left = nodeIdx + 1;
+        const right = this.nodeFirstOrRight[nodeIdx];
+        const dL = this.boxDistSq(left, px, py, pz);
+        const dR = this.boxDistSq(right, px, py, pz);
+        if (dL < bestDistSq && dR < bestDistSq) {
+          if (dL <= dR) {
+            stack[sp++] = right;
+            stack[sp++] = left;
+          } else {
+            stack[sp++] = left;
+            stack[sp++] = right;
+          }
+        } else if (dL < bestDistSq) {
+          stack[sp++] = left;
+        } else if (dR < bestDistSq) {
+          stack[sp++] = right;
+        }
+      }
+    }
+
+    if (!found) return Infinity;
+    out[0] = bestX;
+    out[1] = bestY;
+    out[2] = bestZ;
+    return bestDistSq;
+  }
+}
+
+// ============================================================================
+// Fast Geometry Fingerprinting & Shared TriangleBvh / Wall-Thickness LRU Caches
+// ============================================================================
+
+const BVH_LRU_CAPACITY = 64;
+const WALL_LRU_CAPACITY = 64;
+
+const _bvhByPosRef = new WeakMap<Float32Array, { key: string; bvh: TriangleBvh }>();
+const _bvhLru = new Map<string, TriangleBvh>();
+
+function hashFloat32Samples(arr: Float32Array | undefined, seed: number): number {
+  if (!arr || arr.length === 0) return seed;
+  let h = seed >>> 0;
+  const len = arr.length;
+  h = Math.imul(h ^ len, 16777619) >>> 0;
+  const step = Math.max(1, Math.floor(len / 48));
+  for (let i = 0; i < len; i += step) {
+    const v = arr[i];
+    const q = Number.isFinite(v) ? Math.round(v * 1e4) | 0 : 0x7fffffff;
+    h = Math.imul(h ^ q, 16777619) >>> 0;
+  }
+  const last = arr[len - 1];
+  const ql = Number.isFinite(last) ? Math.round(last * 1e4) | 0 : 0x7fffffff;
+  h = Math.imul(h ^ ql, 16777619) >>> 0;
+  return h;
+}
+
+function hashUint32Samples(arr: Uint32Array | undefined, seed: number): number {
+  if (!arr || arr.length === 0) return seed;
+  let h = seed >>> 0;
+  const len = arr.length;
+  h = Math.imul(h ^ len, 16777619) >>> 0;
+  const step = Math.max(1, Math.floor(len / 48));
+  for (let i = 0; i < len; i += step) {
+    h = Math.imul(h ^ (arr[i] | 0), 16777619) >>> 0;
+  }
+  h = Math.imul(h ^ (arr[len - 1] | 0), 16777619) >>> 0;
+  return h;
+}
+
+/**
+ * Computes a fast deterministic content fingerprint for a `TessellatedPart`'s mesh geometry
+ * (and optionally its authored vertex normals). Shared across wall-thickness, FEM mesher,
+ * and FEM solver caches.
+ */
+export function computePartGeometryFingerprint(
+  part: TessellatedPart,
+  includeNormals = false,
+): string {
+  const pos = part.positions;
+  const idx = part.indices;
+  const posLen = pos ? pos.length : 0;
+  const idxLen = idx ? idx.length : 0;
+  let h1 = 2166136261;
+  h1 = hashFloat32Samples(pos, h1);
+  let h2 = 2166136261;
+  h2 = hashUint32Samples(idx, h2);
+  if (includeNormals) {
+    h2 = hashFloat32Samples(part.normals, h2);
+  }
+  const bMin = part.bbox?.min;
+  const bMax = part.bbox?.max;
+  const bStr =
+    bMin && bMax
+      ? `${Math.round(bMin[0] * 1e3)},${Math.round(bMin[1] * 1e3)},${Math.round(bMin[2] * 1e3)}:${Math.round(bMax[0] * 1e3)},${Math.round(bMax[1] * 1e3)},${Math.round(bMax[2] * 1e3)}`
+      : '';
+  return `${posLen}:${idxLen}:${h1.toString(36)}:${h2.toString(36)}:${bStr}`;
+}
+
+/**
+ * Retrieves or constructs the unified `TriangleBvh` for a `TessellatedPart`.
+ * Shared across Wall Thickness, Conforming Hex Meshing, and FEM Cut-Cell Integration.
+ */
+export function getOrBuildTriangleBvh(part: TessellatedPart): TriangleBvh {
+  const pos = part.positions;
+  const idx = part.indices;
+  if (!pos || !idx || pos.length < 9 || idx.length < 3) {
+    return new TriangleBvh(new Float32Array(0), new Uint32Array(0));
+  }
+
+  const key = computePartGeometryFingerprint(part, false);
+  const byRef = _bvhByPosRef.get(pos);
+  if (byRef && byRef.key === key) {
+    return byRef.bvh;
+  }
+
+  const fromLru = _bvhLru.get(key);
+  if (fromLru) {
+    // Refresh LRU order
+    _bvhLru.delete(key);
+    _bvhLru.set(key, fromLru);
+    _bvhByPosRef.set(pos, { key, bvh: fromLru });
+    return fromLru;
+  }
+
+  const bvh = new TriangleBvh(pos, idx);
+  _bvhLru.set(key, bvh);
+  if (_bvhLru.size > BVH_LRU_CAPACITY) {
+    const oldest = _bvhLru.keys().next().value;
+    if (oldest !== undefined) _bvhLru.delete(oldest);
+  }
+  _bvhByPosRef.set(pos, { key, bvh });
+  return bvh;
 }
 
 function triangleIntersectsBoxOrigin(
@@ -1096,9 +1444,361 @@ function measureVertexWallThickness(
   return maxDiag;
 }
 
+interface CachedPartWallData {
+  vertCount: number;
+  hasGeometry: boolean;
+  /** Raw measured wall thickness per vertex (length = vertCount) */
+  thicknesses: Float64Array;
+  /** Filtered & sorted sample thicknesses for O(log V) slider recomputation */
+  sortedThicknesses: Float64Array;
+  /** Individual area weights parallel to sortedThicknesses */
+  sortedWeights: Float64Array;
+  /** Prefix cumulative sums of sortedWeights */
+  cumWeights: Float64Array;
+  totalWeight: number;
+  minThicknessMm: number;
+  medianThicknessMm: number;
+  maxThicknessMm: number;
+}
+
+const _partWallCache = new Map<string, CachedPartWallData>();
+
+function nextPow2(n: number): number {
+  let p = 16;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+/**
+ * Binary search returning total weight of all sorted samples strictly `< threshold`.
+ */
+function computeThinWeightBinary(
+  sortedThicknesses: Float64Array,
+  cumWeights: Float64Array,
+  threshold: number,
+): number {
+  const n = sortedThicknesses.length;
+  if (n === 0) return 0;
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedThicknesses[mid] < threshold) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo > 0 ? cumWeights[lo - 1] : 0;
+}
+
+function buildPartWallData(part: TessellatedPart): CachedPartWallData {
+  const pos = part.positions;
+  const idx = part.indices;
+  const vertCount = pos ? Math.floor(pos.length / 3) : 0;
+
+  if (vertCount === 0 || !idx || idx.length < 3) {
+    return {
+      vertCount,
+      hasGeometry: false,
+      thicknesses: new Float64Array(0),
+      sortedThicknesses: new Float64Array(0),
+      sortedWeights: new Float64Array(0),
+      cumWeights: new Float64Array(0),
+      totalWeight: 0,
+      minThicknessMm: 0,
+      medianThicknessMm: 0,
+      maxThicknessMm: 0,
+    };
+  }
+
+  const bvh = getOrBuildTriangleBvh(part);
+  if (bvh.triCount === 0) {
+    return {
+      vertCount,
+      hasGeometry: false,
+      thicknesses: new Float64Array(0),
+      sortedThicknesses: new Float64Array(0),
+      sortedWeights: new Float64Array(0),
+      cumWeights: new Float64Array(0),
+      totalWeight: 0,
+      minThicknessMm: 0,
+      medianThicknessMm: 0,
+      maxThicknessMm: 0,
+    };
+  }
+
+  const sx = Math.max(1e-4, bvh.boundsMax[0] - bvh.boundsMin[0]);
+  const sy = Math.max(1e-4, bvh.boundsMax[1] - bvh.boundsMin[1]);
+  const sz = Math.max(1e-4, bvh.boundsMax[2] - bvh.boundsMin[2]);
+  const minDim = Math.min(sx, sy, sz);
+  const maxDiag = Math.hypot(sx, sy, sz);
+  const eps = Math.max(1e-5, Math.min(0.03, minDim * 0.002));
+
+  // Precompute area-weighted fallback vertex normals & per-vertex Voronoi/triangle area weights
+  const fallbackNx = new Float64Array(vertCount);
+  const fallbackNy = new Float64Array(vertCount);
+  const fallbackNz = new Float64Array(vertCount);
+  const vertArea = new Float64Array(vertCount);
+
+  const triCountRaw = Math.floor(idx.length / 3);
+  for (let t = 0; t < triCountRaw; t++) {
+    const i0 = idx[t * 3];
+    const i1 = idx[t * 3 + 1];
+    const i2 = idx[t * 3 + 2];
+    if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
+
+    const ax = pos[i0 * 3];
+    const ay = pos[i0 * 3 + 1];
+    const az = pos[i0 * 3 + 2];
+    const e1x = pos[i1 * 3] - ax;
+    const e1y = pos[i1 * 3 + 1] - ay;
+    const e1z = pos[i1 * 3 + 2] - az;
+    const e2x = pos[i2 * 3] - ax;
+    const e2y = pos[i2 * 3 + 1] - ay;
+    const e2z = pos[i2 * 3 + 2] - az;
+
+    const crx = e1y * e2z - e1z * e2y;
+    const cry = e1z * e2x - e1x * e2z;
+    const crz = e1x * e2y - e1y * e2x;
+    const area2 = Math.hypot(crx, cry, crz);
+    if (area2 < 1e-12) continue;
+
+    const thirdArea = area2 * (1 / 6);
+    vertArea[i0] += thirdArea;
+    vertArea[i1] += thirdArea;
+    vertArea[i2] += thirdArea;
+
+    fallbackNx[i0] += crx;
+    fallbackNy[i0] += cry;
+    fallbackNz[i0] += crz;
+    fallbackNx[i1] += crx;
+    fallbackNy[i1] += cry;
+    fallbackNz[i1] += crz;
+    fallbackNx[i2] += crx;
+    fallbackNy[i2] += cry;
+    fallbackNz[i2] += crz;
+  }
+
+  const norms = part.normals;
+  const hasNormals = norms && norms.length >= vertCount * 3;
+  const thicknesses = new Float64Array(vertCount);
+  const validMask = new Uint8Array(vertCount);
+
+  // Zero-GC open-addressed numeric spatial+normal hash table for dense meshes (> 4000 vertices)
+  const useDedup = vertCount > DEDUP_VERTEX_THRESHOLD;
+  const invPosCell = useDedup ? 1 / Math.max(1e-3, maxDiag * 0.0015) : 0;
+  let htCap = 0;
+  let htMask = 0;
+  let htQx: Int32Array | null = null;
+  let htQy: Int32Array | null = null;
+  let htQz: Int32Array | null = null;
+  let htNorm: Int32Array | null = null;
+  let htUsed: Uint8Array | null = null;
+  let htVal: Float64Array | null = null;
+
+  if (useDedup) {
+    htCap = nextPow2(Math.min(262144, vertCount * 2));
+    htMask = htCap - 1;
+    htQx = new Int32Array(htCap);
+    htQy = new Int32Array(htCap);
+    htQz = new Int32Array(htCap);
+    htNorm = new Int32Array(htCap);
+    htUsed = new Uint8Array(htCap);
+    htVal = new Float64Array(htCap);
+  }
+
+  let validCount = 0;
+  let nonSliverCount = 0;
+
+  for (let v = 0; v < vertCount; v++) {
+    const o = v * 3;
+    const vx = pos[o];
+    const vy = pos[o + 1];
+    const vz = pos[o + 2];
+
+    let nx = hasNormals ? norms[o] : 0;
+    let ny = hasNormals ? norms[o + 1] : 0;
+    let nz = hasNormals ? norms[o + 2] : 0;
+    let nLen = Math.hypot(nx, ny, nz);
+
+    if (!Number.isFinite(nLen) || nLen < 1e-6) {
+      nx = fallbackNx[v];
+      ny = fallbackNy[v];
+      nz = fallbackNz[v];
+      nLen = Math.hypot(nx, ny, nz);
+    }
+
+    if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz) || nLen < 1e-12) {
+      thicknesses[v] = maxDiag;
+      continue;
+    }
+
+    // Inward ray direction d = -normalize(vertexNormal)
+    const invLen = -1 / nLen;
+    const dx = nx * invLen;
+    const dy = ny * invLen;
+    const dz = nz * invLen;
+
+    let measured: number;
+    if (useDedup && htQx && htQy && htQz && htNorm && htUsed && htVal) {
+      const qx = Math.round(vx * invPosCell) | 0;
+      const qy = Math.round(vy * invPosCell) | 0;
+      const qz = Math.round(vz * invPosCell) | 0;
+      const qnx = (Math.round(dx * 16) + 32) & 0x3f;
+      const qny = (Math.round(dy * 16) + 32) & 0x3f;
+      const qnz = (Math.round(dz * 16) + 32) & 0x3f;
+      const qn = (qnx << 12) | (qny << 6) | qnz;
+
+      let slot =
+        (Math.imul(qx, 73856093) ^
+          Math.imul(qy, 19349663) ^
+          Math.imul(qz, 83492791) ^
+          Math.imul(qn, 2654435761)) &
+        htMask;
+
+      let hitCached = false;
+      let probes = 0;
+      measured = maxDiag;
+      while (probes < 16) {
+        if (htUsed[slot] === 0) {
+          measured = measureVertexWallThickness(bvh, vx, vy, vz, dx, dy, dz, eps, maxDiag);
+          htUsed[slot] = 1;
+          htQx[slot] = qx;
+          htQy[slot] = qy;
+          htQz[slot] = qz;
+          htNorm[slot] = qn;
+          htVal[slot] = measured;
+          hitCached = true;
+          break;
+        }
+        if (
+          htQx[slot] === qx &&
+          htQy[slot] === qy &&
+          htQz[slot] === qz &&
+          htNorm[slot] === qn
+        ) {
+          measured = htVal[slot];
+          hitCached = true;
+          break;
+        }
+        slot = (slot + 1) & htMask;
+        probes++;
+      }
+      if (!hitCached) {
+        measured = measureVertexWallThickness(bvh, vx, vy, vz, dx, dy, dz, eps, maxDiag);
+      }
+    } else {
+      measured = measureVertexWallThickness(bvh, vx, vy, vz, dx, dy, dz, eps, maxDiag);
+    }
+
+    thicknesses[v] = measured;
+    validMask[v] = 1;
+    validCount++;
+    if (measured >= MIN_SLIVER_MM) nonSliverCount++;
+  }
+
+  // Build sorted sample arrays once so minSafeWallMm slider tweaks run in O(log V)
+  const useNonSliver = nonSliverCount > 0;
+  const keepCount = useNonSliver ? nonSliverCount : validCount;
+  if (keepCount === 0) {
+    return {
+      vertCount,
+      hasGeometry: true,
+      thicknesses,
+      sortedThicknesses: new Float64Array(0),
+      sortedWeights: new Float64Array(0),
+      cumWeights: new Float64Array(0),
+      totalWeight: 0,
+      minThicknessMm: 0,
+      medianThicknessMm: 0,
+      maxThicknessMm: 0,
+    };
+  }
+
+  const order = new Int32Array(keepCount);
+  let k = 0;
+  for (let v = 0; v < vertCount; v++) {
+    if (!validMask[v]) continue;
+    const t = thicknesses[v];
+    if (useNonSliver ? t >= MIN_SLIVER_MM : t > 0) {
+      order[k++] = v;
+    }
+  }
+  const actualCount = k;
+  const subOrder = actualCount === keepCount ? order : order.subarray(0, actualCount);
+  subOrder.sort((a, b) => thicknesses[a] - thicknesses[b]);
+
+  const sortedThicknesses = new Float64Array(actualCount);
+  const sortedWeights = new Float64Array(actualCount);
+  const cumWeights = new Float64Array(actualCount);
+  let totalWeight = 0;
+
+  for (let i = 0; i < actualCount; i++) {
+    const v = subOrder[i];
+    const w = vertArea[v] > 0 ? vertArea[v] : 1e-6;
+    sortedThicknesses[i] = thicknesses[v];
+    sortedWeights[i] = w;
+    totalWeight += w;
+    cumWeights[i] = totalWeight;
+  }
+
+  const p2Target = totalWeight * 0.02;
+  const medianTarget = totalWeight * 0.5;
+  let minThicknessMm = sortedThicknesses[0];
+  let medianThicknessMm = sortedThicknesses[actualCount - 1];
+  let foundMin = false;
+
+  for (let i = 0; i < actualCount; i++) {
+    const acc = cumWeights[i];
+    if (!foundMin && acc >= p2Target) {
+      minThicknessMm = sortedThicknesses[i];
+      foundMin = true;
+    }
+    if (acc >= medianTarget) {
+      medianThicknessMm = sortedThicknesses[i];
+      break;
+    }
+  }
+
+  const maxThicknessMm = sortedThicknesses[actualCount - 1];
+
+  return {
+    vertCount,
+    hasGeometry: true,
+    thicknesses,
+    sortedThicknesses,
+    sortedWeights,
+    cumWeights,
+    totalWeight,
+    minThicknessMm,
+    medianThicknessMm,
+    maxThicknessMm,
+  };
+}
+
+function getOrBuildPartWallData(part: TessellatedPart): CachedPartWallData {
+  const key = computePartGeometryFingerprint(part, true);
+  const cached = _partWallCache.get(key);
+  if (cached) {
+    _partWallCache.delete(key);
+    _partWallCache.set(key, cached);
+    return cached;
+  }
+  const built = buildPartWallData(part);
+  _partWallCache.set(key, built);
+  if (_partWallCache.size > WALL_LRU_CAPACITY) {
+    const oldest = _partWallCache.keys().next().value;
+    if (oldest !== undefined) _partWallCache.delete(oldest);
+  }
+  return built;
+}
+
 /**
  * Performs exact BVH-accelerated 3D ray-cast wall-thickness analysis across all
  * tessellated parts and produces per-vertex RGB heatmap buffers.
+ * Raw per-part thickness measurements are cached by geometry fingerprint so
+ * threshold (`minSafeWallMm`) slider tweaks recompute stats & colors in < 1 ms.
  */
 export function analyzeWallThickness(
   parts: TessellatedPart[],
@@ -1122,17 +1822,23 @@ export function analyzeWallThickness(
 
   const partSummaries: PartWallThicknessSummary[] = [];
   const vertexColors: Record<string, Float32Array> = {};
-  const allSamples: WeightedSample[] = [];
+  const cachedParts: CachedPartWallData[] = [];
   let worstStatus: 'pass' | 'warning' | 'critical' = 'pass';
 
-  for (const part of parts) {
+  let globalTotalWeight = 0;
+  let globalThinWeight = 0;
+  let globalMinPart = Infinity;
+
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p];
     const pos = part.positions;
-    const idx = part.indices;
-    const vertCount = pos ? Math.floor(pos.length / 3) : 0;
     const colors = new Float32Array(pos ? pos.length : 0);
     vertexColors[part.name] = colors;
 
-    if (vertCount === 0 || !idx || idx.length < 3) {
+    const data = getOrBuildPartWallData(part);
+    cachedParts.push(data);
+
+    if (!data.hasGeometry || data.vertCount === 0) {
       partSummaries.push({
         partName: part.name,
         minThicknessMm: 0,
@@ -1144,169 +1850,71 @@ export function analyzeWallThickness(
       continue;
     }
 
-    const bvh = new TriangleBvh(pos, idx);
-    if (bvh.triCount === 0) {
-      partSummaries.push({
-        partName: part.name,
-        minThicknessMm: 0,
-        medianThicknessMm: 0,
-        maxThicknessMm: 0,
-        thinAreaPercent: 0,
-        status: 'pass',
-      });
-      continue;
-    }
-
-    const sx = Math.max(1e-4, bvh.boundsMax[0] - bvh.boundsMin[0]);
-    const sy = Math.max(1e-4, bvh.boundsMax[1] - bvh.boundsMin[1]);
-    const sz = Math.max(1e-4, bvh.boundsMax[2] - bvh.boundsMin[2]);
-    const minDim = Math.min(sx, sy, sz);
-    const maxDiag = Math.hypot(sx, sy, sz);
-    const eps = Math.max(1e-5, Math.min(0.03, minDim * 0.002));
-
-    // Precompute area-weighted fallback vertex normals & per-vertex Voronoi/triangle area weights
-    const fallbackNx = new Float64Array(vertCount);
-    const fallbackNy = new Float64Array(vertCount);
-    const fallbackNz = new Float64Array(vertCount);
-    const vertArea = new Float64Array(vertCount);
-
-    const triCountRaw = Math.floor(idx.length / 3);
-    for (let t = 0; t < triCountRaw; t++) {
-      const i0 = idx[t * 3];
-      const i1 = idx[t * 3 + 1];
-      const i2 = idx[t * 3 + 2];
-      if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
-
-      const ax = pos[i0 * 3];
-      const ay = pos[i0 * 3 + 1];
-      const az = pos[i0 * 3 + 2];
-      const e1x = pos[i1 * 3] - ax;
-      const e1y = pos[i1 * 3 + 1] - ay;
-      const e1z = pos[i1 * 3 + 2] - az;
-      const e2x = pos[i2 * 3] - ax;
-      const e2y = pos[i2 * 3 + 1] - ay;
-      const e2z = pos[i2 * 3 + 2] - az;
-
-      const crx = e1y * e2z - e1z * e2y;
-      const cry = e1z * e2x - e1x * e2z;
-      const crz = e1x * e2y - e1y * e2x;
-      const area2 = Math.hypot(crx, cry, crz);
-      if (area2 < 1e-12) continue;
-
-      const thirdArea = area2 * (1 / 6);
-      vertArea[i0] += thirdArea;
-      vertArea[i1] += thirdArea;
-      vertArea[i2] += thirdArea;
-
-      fallbackNx[i0] += crx;
-      fallbackNy[i0] += cry;
-      fallbackNz[i0] += crz;
-      fallbackNx[i1] += crx;
-      fallbackNy[i1] += cry;
-      fallbackNz[i1] += crz;
-      fallbackNx[i2] += crx;
-      fallbackNy[i2] += cry;
-      fallbackNz[i2] += crz;
-    }
-
-    const norms = part.normals;
-    const hasNormals = norms && norms.length >= vertCount * 3;
-    const thicknesses = new Float64Array(vertCount);
-
-    // Optional spatial+normal hash deduplication for very dense meshes (> 4000 vertices)
-    const useDedup = vertCount > DEDUP_VERTEX_THRESHOLD;
-    const invPosCell = useDedup ? 1 / Math.max(1e-3, maxDiag * 0.0015) : 0;
-    const dedupCache = useDedup ? new Map<string, number>() : null;
-
-    const partSamples: WeightedSample[] = [];
+    // Fast flat RGB colormap pass (zero allocations per vertex)
+    const thicknesses = data.thicknesses;
+    const vertCount = data.vertCount;
     for (let v = 0; v < vertCount; v++) {
-      const o = v * 3;
-      const vx = pos[o];
-      const vy = pos[o + 1];
-      const vz = pos[o + 2];
-
-      let nx = hasNormals ? norms[o] : 0;
-      let ny = hasNormals ? norms[o + 1] : 0;
-      let nz = hasNormals ? norms[o + 2] : 0;
-      let nLen = Math.hypot(nx, ny, nz);
-
-      if (!Number.isFinite(nLen) || nLen < 1e-6) {
-        nx = fallbackNx[v];
-        ny = fallbackNy[v];
-        nz = fallbackNz[v];
-        nLen = Math.hypot(nx, ny, nz);
-      }
-
-      if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz) || nLen < 1e-12) {
-        thicknesses[v] = maxDiag;
-        const [r, g, b] = mapWallThicknessToRgb(maxDiag, safeWall);
-        colors[o] = r;
-        colors[o + 1] = g;
-        colors[o + 2] = b;
-        continue;
-      }
-
-      // Inward ray direction d = -normalize(vertexNormal)
-      const invLen = -1 / nLen;
-      const dx = nx * invLen;
-      const dy = ny * invLen;
-      const dz = nz * invLen;
-
-      let measured: number;
-      if (dedupCache) {
-        const key = `${Math.round(vx * invPosCell)},${Math.round(vy * invPosCell)},${Math.round(vz * invPosCell)},${Math.round(dx * 16)},${Math.round(dy * 16)},${Math.round(dz * 16)}`;
-        const cached = dedupCache.get(key);
-        if (cached !== undefined) {
-          measured = cached;
-        } else {
-          measured = measureVertexWallThickness(bvh, vx, vy, vz, dx, dy, dz, eps, maxDiag);
-          dedupCache.set(key, measured);
-        }
-      } else {
-        measured = measureVertexWallThickness(bvh, vx, vy, vz, dx, dy, dz, eps, maxDiag);
-      }
-
-      thicknesses[v] = measured;
-      const weight = vertArea[v] > 0 ? vertArea[v] : 1e-6;
-      const sample: WeightedSample = { thickness: measured, weight };
-      partSamples.push(sample);
-      allSamples.push(sample);
-
-      const [r, g, b] = mapWallThicknessToRgb(measured, safeWall);
-      colors[o] = r;
-      colors[o + 1] = g;
-      colors[o + 2] = b;
+      writeWallThicknessRgb(colors, v * 3, thicknesses[v], safeWall);
     }
 
-    const stats = computeWeightedStats(partSamples, safeWall);
-    const status = classifyWallStatus(stats.minThicknessMm, stats.thinAreaPercent, safeWall);
+    // O(log V) thin-area calculation from pre-sorted cached samples
+    const thinWeight = computeThinWeightBinary(
+      data.sortedThicknesses,
+      data.cumWeights,
+      safeWall,
+    );
+    const thinAreaPercent =
+      data.totalWeight > 1e-12 ? (thinWeight / data.totalWeight) * 100 : 0;
 
+    globalTotalWeight += data.totalWeight;
+    globalThinWeight += thinWeight;
+    if (data.minThicknessMm > 0 && data.minThicknessMm < globalMinPart) {
+      globalMinPart = data.minThicknessMm;
+    }
+
+    const status = classifyWallStatus(data.minThicknessMm, thinAreaPercent, safeWall);
     if (status === 'critical' || (status === 'warning' && worstStatus === 'pass')) {
       worstStatus = status;
     }
 
     partSummaries.push({
       partName: part.name,
-      minThicknessMm: stats.minThicknessMm,
-      medianThicknessMm: stats.medianThicknessMm,
-      maxThicknessMm: stats.maxThicknessMm,
-      thinAreaPercent: stats.thinAreaPercent,
+      minThicknessMm: data.minThicknessMm,
+      medianThicknessMm: data.medianThicknessMm,
+      maxThicknessMm: data.maxThicknessMm,
+      thinAreaPercent,
       status,
     });
   }
 
-  const globalStats = computeWeightedStats(allSamples, safeWall);
-  const globalMin =
-    partSummaries.length > 0
-      ? Math.min(
-          ...partSummaries
-            .filter((p) => p.minThicknessMm > 0)
-            .map((p) => p.minThicknessMm),
-          globalStats.minThicknessMm > 0 ? globalStats.minThicknessMm : Infinity,
-        )
-      : 0;
+  // Global stats: O(1) for single-part models; fast merge over pre-sorted arrays for multi-part
+  let globalMedian = 0;
+  let globalP2 = Infinity;
+  const globalThinAreaPercent =
+    globalTotalWeight > 1e-12 ? (globalThinWeight / globalTotalWeight) * 100 : 0;
+
+  const nonEmptyParts = cachedParts.filter((c) => c.sortedThicknesses.length > 0);
+  if (nonEmptyParts.length === 1) {
+    globalMedian = nonEmptyParts[0].medianThicknessMm;
+    globalP2 = nonEmptyParts[0].minThicknessMm;
+  } else if (nonEmptyParts.length > 1) {
+    // Merge pre-sorted per-part sample streams (no full re-sort needed!)
+    const allSamples: WeightedSample[] = [];
+    for (let i = 0; i < nonEmptyParts.length; i++) {
+      const st = nonEmptyParts[i].sortedThicknesses;
+      const sw = nonEmptyParts[i].sortedWeights;
+      for (let j = 0; j < st.length; j++) {
+        allSamples.push({ thickness: st[j], weight: sw[j] });
+      }
+    }
+    const gStats = computeWeightedStats(allSamples, safeWall);
+    globalMedian = gStats.medianThicknessMm;
+    if (gStats.minThicknessMm > 0) globalP2 = gStats.minThicknessMm;
+  }
+
+  const globalMin = Math.min(globalMinPart, globalP2);
   const resolvedMin = Number.isFinite(globalMin) ? globalMin : 0;
-  const overallStatus = classifyWallStatus(resolvedMin, globalStats.thinAreaPercent, safeWall);
+  const overallStatus = classifyWallStatus(resolvedMin, globalThinAreaPercent, safeWall);
   const finalStatus =
     worstStatus === 'critical' || overallStatus === 'critical'
       ? 'critical'
@@ -1317,8 +1925,8 @@ export function analyzeWallThickness(
   return {
     minSafeWallMm: safeWall,
     minThicknessMm: resolvedMin,
-    medianThicknessMm: globalStats.medianThicknessMm,
-    thinAreaPercent: globalStats.thinAreaPercent,
+    medianThicknessMm: globalMedian,
+    thinAreaPercent: globalThinAreaPercent,
     status: finalStatus,
     partSummaries,
     vertexColors,

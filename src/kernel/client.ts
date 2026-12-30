@@ -1,7 +1,11 @@
 import type {
   BuildResult,
+  BuildStats,
+  EvaluateLod,
   ExportFormat,
   ExportResult,
+  TessellatedPart,
+  WorkerBuildPart,
   WorkerRequest,
   WorkerResponse,
 } from './types';
@@ -11,15 +15,46 @@ interface PendingRequest<T> {
   reject: (err: Error) => void;
 }
 
+interface QueuedBuildEntry extends PendingRequest<BuildResult> {
+  requestId: number;
+  source: string;
+  importedAssets?: Record<string, string>;
+  lod?: EvaluateLod;
+}
+
+const EMPTY_STATS: BuildStats = {
+  parseMs: 0,
+  evalMs: 0,
+  tessellateMs: 0,
+  totalMs: 0,
+  partCount: 0,
+  faceCount: 0,
+  edgeCount: 0,
+  triangleCount: 0,
+  cacheHits: 0,
+};
+
+function isUnchangedStub(part: WorkerBuildPart): part is Extract<WorkerBuildPart, { unchanged: true }> {
+  return 'unchanged' in part && part.unchanged === true;
+}
+
 export class KernelClient {
   private worker: Worker;
   private nextRequestId = 1;
+  private nextVerifyRequestId = 1;
   private latestBuildId = 0;
   private readyPromise: Promise<{ kernelName: string; initMs: number }> | null = null;
   private resolveReady: ((info: { kernelName: string; initMs: number }) => void) | null = null;
   private rejectReady: ((err: Error) => void) | null = null;
-  private pendingBuilds = new Map<number, PendingRequest<BuildResult>>();
+  /** At most 1 active build in flight in the worker */
+  private inFlightBuild: (PendingRequest<BuildResult> & { requestId: number }) | null = null;
+  /** At most 1 pending latest-wins build slot waiting behind inFlightBuild */
+  private queuedBuild: QueuedBuildEntry | null = null;
+  /** Isolated verification RPCs (never affect latestBuildId or viewport delta state) */
+  private pendingVerifyBuilds = new Map<number, PendingRequest<BuildResult>>();
   private pendingExports = new Map<number, PendingRequest<ExportResult>>();
+  /** Client-side part cache preserving referential equality (===) across delta transfers */
+  private lastPartCache = new Map<string, TessellatedPart>();
   private statusListeners = new Set<(message: string) => void>();
   private importedAssets = new Map<string, string>();
   private disposed = false;
@@ -96,23 +131,77 @@ export class KernelClient {
     return this.readyPromise;
   }
 
-  build(source: string, importedAssets?: Record<string, string>): Promise<BuildResult> {
+  /**
+   * Primary viewport build with 1-slot latest-wins queue coalescing:
+   * at most 1 build runs in the worker and at most 1 latest build waits behind it.
+   * Intermediate superseded requests resolve cleanly with `superseded: true` so
+   * `isLatestBuild(result)` is false and callers never see spurious errors.
+   */
+  build(
+    source: string,
+    importedAssets?: Record<string, string>,
+    options?: { lod?: EvaluateLod }
+  ): Promise<BuildResult> {
     if (this.disposed) {
       return Promise.reject(new Error('KernelClient has been disposed'));
     }
     const requestId = this.nextRequestId++;
     this.latestBuildId = requestId;
     const assets = this.snapshotAssets(importedAssets);
+    const lod = options?.lod;
 
     return new Promise<BuildResult>((resolve, reject) => {
-      this.pendingBuilds.set(requestId, { resolve, reject });
-      this.send({ type: 'build', requestId, source, importedAssets: assets });
+      if (!this.inFlightBuild) {
+        this.inFlightBuild = { requestId, resolve, reject };
+        this.send({ type: 'build', requestId, source, importedAssets: assets, lod });
+        return;
+      }
+
+      // Coalesce into the single pending slot, superseding any earlier queued request
+      if (this.queuedBuild) {
+        const prev = this.queuedBuild;
+        prev.resolve({
+          requestId: prev.requestId,
+          parts: [],
+          diagnostics: [],
+          stats: { ...EMPTY_STATS },
+          superseded: true,
+        });
+      }
+      this.queuedBuild = { requestId, source, importedAssets: assets, lod, resolve, reject };
+    });
+  }
+
+  /**
+   * Isolated verification build RPC (e.g. for AI compile checks).
+   * Uses an independent request counter and NEVER modifies `latestBuildId`,
+   * the viewport build queue, or delta-transfer cache state.
+   */
+  verifyBuild(
+    source: string,
+    importedAssets?: Record<string, string>,
+    options?: { lod?: EvaluateLod }
+  ): Promise<BuildResult> {
+    if (this.disposed) {
+      return Promise.reject(new Error('KernelClient has been disposed'));
+    }
+    const verifyRequestId = this.nextVerifyRequestId++;
+    const assets = this.snapshotAssets(importedAssets);
+    return new Promise<BuildResult>((resolve, reject) => {
+      this.pendingVerifyBuilds.set(verifyRequestId, { resolve, reject });
+      this.send({
+        type: 'verifyBuild',
+        verifyRequestId,
+        source,
+        importedAssets: assets,
+        lod: options?.lod,
+      });
     });
   }
 
   /** Returns true if the given BuildResult corresponds to the most recent build request. */
   isLatestBuild(result: BuildResult): boolean {
-    return result.requestId === this.latestBuildId;
+    return !result.superseded && result.requestId === this.latestBuildId;
   }
 
   exportModel(
@@ -137,7 +226,26 @@ export class KernelClient {
     this.disposed = true;
     this.worker.terminate();
     this.rejectAll(new Error('KernelClient disposed'));
+    this.lastPartCache.clear();
     this.statusListeners.clear();
+  }
+
+  private flushQueuedBuild(): void {
+    if (this.disposed || this.inFlightBuild || !this.queuedBuild) return;
+    const next = this.queuedBuild;
+    this.queuedBuild = null;
+    this.inFlightBuild = {
+      requestId: next.requestId,
+      resolve: next.resolve,
+      reject: next.reject,
+    };
+    this.send({
+      type: 'build',
+      requestId: next.requestId,
+      source: next.source,
+      importedAssets: next.importedAssets,
+      lod: next.lod,
+    });
   }
 
   private send(req: WorkerRequest): void {
@@ -159,9 +267,41 @@ export class KernelClient {
         break;
       }
       case 'buildResult': {
-        const pending = this.pendingBuilds.get(msg.result.requestId);
+        const rehydratedParts: TessellatedPart[] = [];
+        const nextCache = new Map<string, TessellatedPart>();
+        for (const item of msg.result.parts) {
+          if (isUnchangedStub(item)) {
+            const cached = this.lastPartCache.get(item.id);
+            if (cached) {
+              rehydratedParts.push(cached);
+              nextCache.set(item.id, cached);
+            }
+          } else {
+            rehydratedParts.push(item);
+            nextCache.set(item.id, item);
+          }
+        }
+        this.lastPartCache = nextCache;
+
+        const hydratedResult: BuildResult = {
+          requestId: msg.result.requestId,
+          parts: rehydratedParts,
+          diagnostics: msg.result.diagnostics,
+          stats: msg.result.stats,
+        };
+
+        const inflight = this.inFlightBuild;
+        if (inflight && inflight.requestId === msg.result.requestId) {
+          this.inFlightBuild = null;
+          inflight.resolve(hydratedResult);
+          this.flushQueuedBuild();
+        }
+        break;
+      }
+      case 'verifyBuildResult': {
+        const pending = this.pendingVerifyBuilds.get(msg.verifyRequestId);
         if (pending) {
-          this.pendingBuilds.delete(msg.result.requestId);
+          this.pendingVerifyBuilds.delete(msg.verifyRequestId);
           pending.resolve(msg.result);
         }
         break;
@@ -180,11 +320,20 @@ export class KernelClient {
       }
       case 'error': {
         const err = new Error(msg.message);
+        if (msg.verifyRequestId !== undefined) {
+          const v = this.pendingVerifyBuilds.get(msg.verifyRequestId);
+          if (v) {
+            this.pendingVerifyBuilds.delete(msg.verifyRequestId);
+            v.reject(err);
+            return;
+          }
+        }
         if (msg.requestId !== undefined) {
-          const b = this.pendingBuilds.get(msg.requestId);
-          if (b) {
-            this.pendingBuilds.delete(msg.requestId);
-            b.reject(err);
+          if (this.inFlightBuild && this.inFlightBuild.requestId === msg.requestId) {
+            const inflight = this.inFlightBuild;
+            this.inFlightBuild = null;
+            inflight.reject(err);
+            this.flushQueuedBuild();
             return;
           }
           const e = this.pendingExports.get(msg.requestId);
@@ -212,8 +361,18 @@ export class KernelClient {
       this.rejectReady = null;
       this.readyPromise = null;
     }
-    for (const p of this.pendingBuilds.values()) p.reject(err);
-    this.pendingBuilds.clear();
+    if (this.inFlightBuild) {
+      const inflight = this.inFlightBuild;
+      this.inFlightBuild = null;
+      inflight.reject(err);
+    }
+    if (this.queuedBuild) {
+      const queued = this.queuedBuild;
+      this.queuedBuild = null;
+      queued.reject(err);
+    }
+    for (const p of this.pendingVerifyBuilds.values()) p.reject(err);
+    this.pendingVerifyBuilds.clear();
     for (const p of this.pendingExports.values()) p.reject(err);
     this.pendingExports.clear();
   }

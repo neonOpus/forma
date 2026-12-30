@@ -365,9 +365,9 @@ describe('exportPartsTo3MF', () => {
       'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"'
     );
 
-    expect(modelXml).toContain('<m:basematerials id="1">');
-    expect(modelXml).toContain('<m:base name="Base Plate" displaycolor="#3B82F6FF"/>');
-    expect(modelXml).toContain('<m:base name="Top Cover" displaycolor="#F9731680"/>');
+    expect(modelXml).toContain('<basematerials id="1">');
+    expect(modelXml).toContain('<base name="Base Plate" displaycolor="#3B82F6FF"/>');
+    expect(modelXml).toContain('<base name="Top Cover" displaycolor="#F9731680"/>');
 
     expect(modelXml).toContain(
       '<object id="2" name="Base Plate" type="model" pid="1" pindex="0">'

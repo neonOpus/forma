@@ -788,12 +788,12 @@ describe('Suite 3 — 3MF Archive & XML Integrity Across ALL 13 Presets', () => 
       const objectMatches = [...modelXml.matchAll(/<object\s+id="(\d+)"[^>]*type="model"[^>]*>/g)];
       const buildItemMatches = [...modelXml.matchAll(/<item\s+objectid="(\d+)"\s*\/>/g)];
       const baseMatMatches = [
-        ...modelXml.matchAll(/<m:base\s+name="[^"]*"\s+displaycolor="(#[0-9A-F]{8})"\s*\/>/g),
+        ...modelXml.matchAll(/<base\s+name="[^"]*"\s+displaycolor="(#[0-9A-F]{8})"\s*\/>/g),
       ];
 
       expect(objectMatches.length, `${preset.id}: 3MF <object> count === parts.length`).toBe(parts.length);
       expect(buildItemMatches.length, `${preset.id}: 3MF <item> count === parts.length`).toBe(parts.length);
-      expect(baseMatMatches.length, `${preset.id}: 3MF <m:base> count === parts.length`).toBe(parts.length);
+      expect(baseMatMatches.length, `${preset.id}: 3MF <base> count === parts.length`).toBe(parts.length);
 
       // Verify every build item references a declared object ID
       const objectIds = new Set(objectMatches.map((m) => m[1]));

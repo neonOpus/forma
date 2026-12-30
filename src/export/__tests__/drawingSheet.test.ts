@@ -393,7 +393,7 @@ describe('generateDrawingSheet — ISO / ASME Multi-View A4 Engineering Blueprin
 
   it('caps large assembly BOM cleanly with overflow summary and escapes XML special characters', () => {
     const parts: TessellatedPart[] = [];
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < 19; i++) {
       parts.push(
         makeBoxPart(
           `p_${i}`,
@@ -410,7 +410,7 @@ describe('generateDrawingSheet — ISO / ASME Multi-View A4 Engineering Blueprin
     });
 
     assertWellFormedXml(result.svg);
-    expect(result.svg).toContain('BILL OF MATERIALS (9 PARTS)');
+    expect(result.svg).toContain('BILL OF MATERIALS (19 PARTS)');
     expect(result.svg).toContain('+ 3 additional parts in assembly');
     expect(result.svg).toContain('&lt;Rev A&gt; &amp; &quot;Linkage&quot;');
     expect(result.svg).toContain('DOC-A&amp;B');

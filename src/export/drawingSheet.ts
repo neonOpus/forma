@@ -69,10 +69,12 @@ const NOTES_H = 20;
 const NOTES_TOP = INNER_BOTTOM - NOTES_H; // 179
 
 // BOM table constants (stacked neatly directly above Title Block when parts.length > 1)
-const BOM_MAX_VISIBLE_ROWS = 6;
+const BOM_MAX_VISIBLE_ROWS = 16;
+const BOM_COMPACT_THRESHOLD = 6;
 const BOM_BANNER_H = 4.2;
 const BOM_COL_HEADER_H = 3.8;
 const BOM_ROW_H = 3.6;
+const BOM_MAX_HEIGHT_MM = 52.0;
 
 // Quadrant horizontal column bounds inside inner frame
 const LEFT_COL_LEFT = INNER_LEFT + 3; // 14
@@ -392,12 +394,59 @@ function projectIsoPoint(x: number, y: number, z: number): [number, number] {
   return [u, v];
 }
 
-function computeBomHeight(partCount: number): number {
-  if (partCount <= 1) return 0;
+interface BomLayout {
+  visibleRows: number;
+  hasOverflow: boolean;
+  bannerH: number;
+  colHeaderH: number;
+  rowH: number;
+  totalHeight: number;
+  compact: boolean;
+}
+
+function computeBomLayout(partCount: number): BomLayout {
+  if (partCount <= 1) {
+    return {
+      visibleRows: 0,
+      hasOverflow: false,
+      bannerH: 0,
+      colHeaderH: 0,
+      rowH: 0,
+      totalHeight: 0,
+      compact: false,
+    };
+  }
   const visibleRows = Math.min(partCount, BOM_MAX_VISIBLE_ROWS);
   const hasOverflow = partCount > BOM_MAX_VISIBLE_ROWS;
   const rowCount = visibleRows + (hasOverflow ? 1 : 0);
-  return BOM_BANNER_H + BOM_COL_HEADER_H + rowCount * BOM_ROW_H;
+
+  if (partCount <= BOM_COMPACT_THRESHOLD) {
+    return {
+      visibleRows,
+      hasOverflow,
+      bannerH: BOM_BANNER_H,
+      colHeaderH: BOM_COL_HEADER_H,
+      rowH: BOM_ROW_H,
+      totalHeight: BOM_BANNER_H + BOM_COL_HEADER_H + rowCount * BOM_ROW_H,
+      compact: false,
+    };
+  }
+
+  // Dynamic compact row height above 6 rows so up to 16 parts fit cleanly above Title Block
+  // without ever crowding the Top / Right orthographic view bands.
+  const bannerH = 3.6;
+  const colHeaderH = 3.2;
+  const maxBodyH = Math.max(12, BOM_MAX_HEIGHT_MM - bannerH - colHeaderH);
+  const rowH = Math.min(3.2, Math.max(2.35, maxBodyH / rowCount));
+  return {
+    visibleRows,
+    hasOverflow,
+    bannerH,
+    colHeaderH,
+    rowH,
+    totalHeight: bannerH + colHeaderH + rowCount * rowH,
+    compact: true,
+  };
 }
 
 function selectEngineeringScale(
@@ -877,10 +926,12 @@ function renderIsoBalloons(params: {
 
   if (parts.length <= 1) return '';
 
-  const BALLOON_R = 2.6;
-  const ANCHOR_DOT_R = 0.65;
-  const CLEARANCE_MARGIN = BALLOON_R + 3.0;
-  const MIN_BALLOON_SEP = BALLOON_R * 2 + 1.5;
+  const visibleCount = Math.min(parts.length, BOM_MAX_VISIBLE_ROWS);
+  const BALLOON_R = visibleCount <= BOM_COMPACT_THRESHOLD ? 2.6 : visibleCount <= 10 ? 2.2 : 1.9;
+  const ANCHOR_DOT_R = visibleCount <= BOM_COMPACT_THRESHOLD ? 0.65 : 0.55;
+  const CLEARANCE_MARGIN = BALLOON_R + (visibleCount <= BOM_COMPACT_THRESHOLD ? 3.0 : 2.2);
+  const MIN_BALLOON_SEP = BALLOON_R * 2 + (visibleCount <= BOM_COMPACT_THRESHOLD ? 1.5 : 0.9);
+  const BALLOON_FONT = visibleCount <= BOM_COMPACT_THRESHOLD ? 2.45 : visibleCount <= 10 ? 2.05 : 1.8;
 
   // Strict clamping box inside the Isometric quadrant (and well inside A4 0..297 x 0..210)
   const minBx = RIGHT_COL_LEFT + BALLOON_R + 1.0;
@@ -911,7 +962,6 @@ function renderIsoBalloons(params: {
     by: number;
   }
 
-  const visibleCount = Math.min(parts.length, BOM_MAX_VISIBLE_ROWS);
   const balloons: BalloonItem[] = [];
 
   for (let i = 0; i < visibleCount; i++) {
@@ -1010,7 +1060,8 @@ function renderIsoBalloons(params: {
   }
 
   // Iterative collision-avoidance nudging so no two balloons ever overlap
-  for (let iter = 0; iter < 28; iter++) {
+  const maxIters = visibleCount <= BOM_COMPACT_THRESHOLD ? 28 : 44;
+  for (let iter = 0; iter < maxIters; iter++) {
     let moved = false;
     for (let a = 0; a < balloons.length; a++) {
       for (let b = a + 1; b < balloons.length; b++) {
@@ -1064,7 +1115,7 @@ function renderIsoBalloons(params: {
       `        <line x1="${fmt(lx1)}" y1="${fmt(ly1)}" x2="${fmt(bl.px)}" y2="${fmt(bl.py)}" stroke="${palette.dimLine}" stroke-width="0.22"/>`,
       `        <circle cx="${fmt(bl.px)}" cy="${fmt(bl.py)}" r="${fmt(ANCHOR_DOT_R, 2)}" fill="${palette.dimLine}"/>`,
       `        <circle cx="${fmt(bl.bx)}" cy="${fmt(bl.by)}" r="${fmt(BALLOON_R, 2)}" fill="${palette.paperBg}" stroke="${palette.blockBorder}" stroke-width="0.32"/>`,
-      `        <text x="${fmt(bl.bx)}" y="${fmt(bl.by + 0.85)}" text-anchor="middle" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="2.45" font-weight="700">${bl.itemNum}</text>`,
+      `        <text x="${fmt(bl.bx)}" y="${fmt(bl.by + BALLOON_FONT * 0.35)}" text-anchor="middle" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="${fmt(BALLOON_FONT, 2)}" font-weight="700">${bl.itemNum}</text>`,
       '      </g>'
     );
   }
@@ -1075,11 +1126,13 @@ function renderIsoBalloons(params: {
 function renderBomTable(
   parts: TessellatedPart[],
   dfmReport: DfmReport | null | undefined,
-  bomHeight: number,
+  bomLayout: BomLayout,
   palette: ThemePalette
 ): string {
+  const bomHeight = bomLayout.totalHeight;
   if (parts.length <= 1 || bomHeight <= 0) return '';
 
+  const { visibleRows: visibleCount, hasOverflow, bannerH, colHeaderH, rowH, compact } = bomLayout;
   const x0 = TITLE_LEFT;
   const x1 = INNER_RIGHT;
   const y0 = TITLE_TOP - bomHeight;
@@ -1098,45 +1151,52 @@ function renderBomTable(
     }
   }
 
+  const bannerFont = compact ? 1.75 : 1.9;
+  const hdrFont = compact ? 1.38 : 1.5;
+  const rowFontItem = compact ? Math.min(1.65, rowH * 0.56) : 1.85;
+  const rowFontName = compact ? Math.min(1.6, rowH * 0.55) : 1.8;
+  const rowFontMatl = compact ? Math.min(1.48, rowH * 0.52) : 1.65;
+  const rowFontEnv = compact ? Math.min(1.52, rowH * 0.52) : 1.7;
+  const rowFontVol = compact ? Math.min(1.55, rowH * 0.54) : 1.75;
+  const rowTextOffset = compact ? rowH * 0.72 : 2.55;
+
   const out: string[] = ['  <g id="bom-table">'];
 
   // Background + banner + column header strip
   out.push(
     `    <rect x="${x0}" y="${fmt(y0)}" width="${TITLE_W}" height="${fmt(bomHeight)}" fill="${palette.paperBg}" stroke="${palette.blockBorder}" stroke-width="0.38"/>`,
-    `    <rect x="${x0}" y="${fmt(y0)}" width="${TITLE_W}" height="${fmt(BOM_BANNER_H + BOM_COL_HEADER_H)}" fill="${palette.blockHeaderBg}" stroke="none"/>`,
+    `    <rect x="${x0}" y="${fmt(y0)}" width="${TITLE_W}" height="${fmt(bannerH + colHeaderH)}" fill="${palette.blockHeaderBg}" stroke="none"/>`,
     `    <rect x="${x0}" y="${fmt(y0)}" width="${TITLE_W}" height="${fmt(bomHeight)}" fill="none" stroke="${palette.blockBorder}" stroke-width="0.38"/>`,
     // Banner title
-    `    <text x="${fmt(x0 + 2)}" y="${fmt(y0 + 2.95)}" fill="${palette.blockValue}" font-family="${FONT_SANS}" font-size="1.9" font-weight="700" letter-spacing="0.08em">BILL OF MATERIALS (${parts.length} PARTS)</text>`,
-    `    <line x1="${x0}" y1="${fmt(y0 + BOM_BANNER_H)}" x2="${x1}" y2="${fmt(y0 + BOM_BANNER_H)}" stroke="${palette.blockRule}" stroke-width="0.22"/>`
+    `    <text x="${fmt(x0 + 2)}" y="${fmt(y0 + bannerH * 0.7)}" fill="${palette.blockValue}" font-family="${FONT_SANS}" font-size="${fmt(bannerFont, 2)}" font-weight="700" letter-spacing="0.08em">BILL OF MATERIALS (${parts.length} PARTS)</text>`,
+    `    <line x1="${x0}" y1="${fmt(y0 + bannerH)}" x2="${x1}" y2="${fmt(y0 + bannerH)}" stroke="${palette.blockRule}" stroke-width="0.22"/>`
   );
 
   // Column headers
-  const hdrBaseY = y0 + BOM_BANNER_H + 2.65;
-  const rowsTopY = y0 + BOM_BANNER_H + BOM_COL_HEADER_H;
+  const hdrBaseY = y0 + bannerH + colHeaderH * 0.7;
+  const rowsTopY = y0 + bannerH + colHeaderH;
   out.push(
-    `    <text x="${fmt((x0 + colItemR) * 0.5)}" y="${fmt(hdrBaseY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.5" font-weight="700">ITEM</text>`,
-    `    <text x="${fmt(colItemR + 1.5)}" y="${fmt(hdrBaseY)}" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.5" font-weight="700">PART NAME</text>`,
-    `    <text x="${fmt((colNameR + colMatlR) * 0.5)}" y="${fmt(hdrBaseY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.5" font-weight="700">MATL</text>`,
-    `    <text x="${fmt(colEnvR - 1.5)}" y="${fmt(hdrBaseY)}" text-anchor="end" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.5" font-weight="700">ENVELOPE (mm)</text>`,
-    `    <text x="${fmt(x1 - 1.5)}" y="${fmt(hdrBaseY)}" text-anchor="end" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.5" font-weight="700">VOL (cm³)</text>`,
+    `    <text x="${fmt((x0 + colItemR) * 0.5)}" y="${fmt(hdrBaseY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(hdrFont, 2)}" font-weight="700">ITEM</text>`,
+    `    <text x="${fmt(colItemR + 1.5)}" y="${fmt(hdrBaseY)}" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(hdrFont, 2)}" font-weight="700">PART NAME</text>`,
+    `    <text x="${fmt((colNameR + colMatlR) * 0.5)}" y="${fmt(hdrBaseY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(hdrFont, 2)}" font-weight="700">MATL</text>`,
+    `    <text x="${fmt(colEnvR - 1.5)}" y="${fmt(hdrBaseY)}" text-anchor="end" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(hdrFont, 2)}" font-weight="700">ENVELOPE (mm)</text>`,
+    `    <text x="${fmt(x1 - 1.5)}" y="${fmt(hdrBaseY)}" text-anchor="end" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(hdrFont, 2)}" font-weight="700">VOL (cm³)</text>`,
     `    <line x1="${x0}" y1="${fmt(rowsTopY)}" x2="${x1}" y2="${fmt(rowsTopY)}" stroke="${palette.blockRule}" stroke-width="0.24"/>`
   );
 
-  const visibleCount = Math.min(parts.length, BOM_MAX_VISIBLE_ROWS);
-  const dividersBottomY =
-    parts.length > BOM_MAX_VISIBLE_ROWS ? rowsTopY + visibleCount * BOM_ROW_H : TITLE_TOP;
+  const dividersBottomY = hasOverflow ? rowsTopY + visibleCount * rowH : TITLE_TOP;
 
   // Column dividers from column header down to bottom of visible BOM rows
   for (const cx of [colItemR, colNameR, colMatlR, colEnvR]) {
     out.push(
-      `    <line x1="${fmt(cx)}" y1="${fmt(y0 + BOM_BANNER_H)}" x2="${fmt(cx)}" y2="${fmt(dividersBottomY)}" stroke="${palette.blockRule}" stroke-width="0.18"/>`
+      `    <line x1="${fmt(cx)}" y1="${fmt(y0 + bannerH)}" x2="${fmt(cx)}" y2="${fmt(dividersBottomY)}" stroke="${palette.blockRule}" stroke-width="0.18"/>`
     );
   }
 
   for (let i = 0; i < visibleCount; i++) {
     const part = parts[i];
-    const rowTop = rowsTopY + i * BOM_ROW_H;
-    const textY = rowTop + 2.55;
+    const rowTop = rowsTopY + i * rowH;
+    const textY = rowTop + rowTextOffset;
     const partName = (part.name ?? '').trim() || (part.id ?? '').trim() || `Part ${i + 1}`;
     const matlShort = resolveMaterialSpec(part.material)?.shortName ?? '—';
     const size = part.bbox?.size ?? [0, 0, 0];
@@ -1147,25 +1207,25 @@ function renderBomTable(
     const volStr = volCm3 >= 100 ? fmtMetric(volCm3, 1) : fmtMetric(volCm3, 2);
 
     out.push(
-      `    <text x="${fmt((x0 + colItemR) * 0.5)}" y="${fmt(textY)}" text-anchor="middle" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="1.85" font-weight="600">${i + 1}</text>`,
-      `    <text x="${fmt(colItemR + 1.5)}" y="${fmt(textY)}" fill="${palette.blockValue}" font-family="${FONT_SANS}" font-size="1.8">${escapeXml(truncateText(partName, 21))}</text>`,
-      `    <text x="${fmt((colNameR + colMatlR) * 0.5)}" y="${fmt(textY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_MONO}" font-size="1.65" font-weight="600">${escapeXml(truncateText(matlShort, 10))}</text>`,
-      `    <text x="${fmt(colEnvR - 1.5)}" y="${fmt(textY)}" text-anchor="end" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="1.7">${escapeXml(envStr)}</text>`,
-      `    <text x="${fmt(x1 - 1.5)}" y="${fmt(textY)}" text-anchor="end" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="1.75">${escapeXml(volStr)}</text>`
+      `    <text x="${fmt((x0 + colItemR) * 0.5)}" y="${fmt(textY)}" text-anchor="middle" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="${fmt(rowFontItem, 2)}" font-weight="600">${i + 1}</text>`,
+      `    <text x="${fmt(colItemR + 1.5)}" y="${fmt(textY)}" fill="${palette.blockValue}" font-family="${FONT_SANS}" font-size="${fmt(rowFontName, 2)}">${escapeXml(truncateText(partName, compact ? 23 : 21))}</text>`,
+      `    <text x="${fmt((colNameR + colMatlR) * 0.5)}" y="${fmt(textY)}" text-anchor="middle" fill="${palette.blockLabel}" font-family="${FONT_MONO}" font-size="${fmt(rowFontMatl, 2)}" font-weight="600">${escapeXml(truncateText(matlShort, 10))}</text>`,
+      `    <text x="${fmt(colEnvR - 1.5)}" y="${fmt(textY)}" text-anchor="end" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="${fmt(rowFontEnv, 2)}">${escapeXml(envStr)}</text>`,
+      `    <text x="${fmt(x1 - 1.5)}" y="${fmt(textY)}" text-anchor="end" fill="${palette.blockValue}" font-family="${FONT_MONO}" font-size="${fmt(rowFontVol, 2)}">${escapeXml(volStr)}</text>`
     );
 
-    if (i < visibleCount - 1 || parts.length > BOM_MAX_VISIBLE_ROWS) {
+    if (i < visibleCount - 1 || hasOverflow) {
       out.push(
-        `    <line x1="${x0}" y1="${fmt(rowTop + BOM_ROW_H)}" x2="${x1}" y2="${fmt(rowTop + BOM_ROW_H)}" stroke="${palette.blockRule}" stroke-width="0.14" stroke-opacity="0.65"/>`
+        `    <line x1="${x0}" y1="${fmt(rowTop + rowH)}" x2="${x1}" y2="${fmt(rowTop + rowH)}" stroke="${palette.blockRule}" stroke-width="0.14" stroke-opacity="0.65"/>`
       );
     }
   }
 
-  if (parts.length > BOM_MAX_VISIBLE_ROWS) {
-    const remaining = parts.length - BOM_MAX_VISIBLE_ROWS;
-    const overflowY = rowsTopY + visibleCount * BOM_ROW_H + 2.5;
+  if (hasOverflow) {
+    const remaining = parts.length - visibleCount;
+    const overflowY = rowsTopY + visibleCount * rowH + rowTextOffset;
     out.push(
-      `    <text x="${fmt(x0 + 2.5)}" y="${fmt(overflowY)}" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="1.75" font-style="italic">+ ${remaining} additional part${remaining === 1 ? '' : 's'} in assembly</text>`
+      `    <text x="${fmt(x0 + 2.5)}" y="${fmt(overflowY)}" fill="${palette.blockLabel}" font-family="${FONT_SANS}" font-size="${fmt(rowFontName, 2)}" font-style="italic">+ ${remaining} additional part${remaining === 1 ? '' : 's'} in assembly</text>`
     );
   }
 
@@ -1441,7 +1501,8 @@ export function generateDrawingSheet(
   const H = bounds.height;
 
   // 2. Compute layout bands cleanly above Title Block and (optional) BOM Table
-  const bomHeight = computeBomHeight(safeParts.length);
+  const bomLayout = computeBomLayout(safeParts.length);
+  const bomHeight = bomLayout.totalHeight;
   const usableTopY = INNER_TOP + 3; // 14
   const usableBottomY = (bomHeight > 0 ? TITLE_TOP - bomHeight : TITLE_TOP) - 3;
   const totalRowSpaceH = Math.max(MIN_TOP_ROW_H + MIN_BOTTOM_ROW_H, usableBottomY - usableTopY - ROW_GAP);
@@ -1593,17 +1654,27 @@ export function generateDrawingSheet(
   const volumeText = `${totalVolumeCm3 >= 100 ? fmtMetric(totalVolumeCm3, 1) : fmtMetric(totalVolumeCm3, 2)} cm³`;
   const surfaceAreaText = `${totalAreaCm2 >= 100 ? fmtMetric(totalAreaCm2, 1) : fmtMetric(totalAreaCm2, 2)} cm²`;
   const resolvedPartMaterials = new Set<string>();
+  const effectiveMaterials = new Set<string>();
   for (const p of safeParts) {
     const spec = resolveMaterialSpec(p.material);
-    if (spec) resolvedPartMaterials.add(spec.name);
+    if (spec) {
+      resolvedPartMaterials.add(spec.name);
+      effectiveMaterials.add(spec.name);
+    } else if (dfmReport?.material?.name) {
+      effectiveMaterials.add(dfmReport.material.name);
+    }
   }
-  const fallbackMaterialText =
-    resolvedPartMaterials.size === 1
-      ? Array.from(resolvedPartMaterials)[0]
-      : resolvedPartMaterials.size > 1
-        ? 'MIXED (SEE BOM)'
-        : 'UNSPECIFIED';
-  const materialText = dfmReport?.material?.name ?? fallbackMaterialText;
+  if (dfmReport?.parts) {
+    for (const pr of dfmReport.parts) {
+      if (pr.materialName) effectiveMaterials.add(pr.materialName);
+    }
+  }
+  const materialText =
+    resolvedPartMaterials.size > 1 || effectiveMaterials.size > 1
+      ? 'MIXED (SEE BOM)'
+      : resolvedPartMaterials.size === 1
+        ? Array.from(resolvedPartMaterials)[0]
+        : dfmReport?.material?.name ?? 'UNSPECIFIED';
   const massText =
     dfmReport && dfmReport.partCount > 0 ? fmtMass(dfmReport.totalMassGrams) : '—';
 
@@ -1831,7 +1902,7 @@ export function generateDrawingSheet(
 
   // Bill of Materials (BOM) table above Title Block when parts.length > 1
   if (safeParts.length > 1) {
-    lines.push(renderBomTable(safeParts, dfmReport, bomHeight, palette));
+    lines.push(renderBomTable(safeParts, dfmReport, bomLayout, palette));
   }
 
   // Engineering Title Block (bottom-right)

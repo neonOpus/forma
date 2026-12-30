@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDot,
+  CircleSlash,
   Code2,
   Combine,
   Copy,
@@ -1102,6 +1103,17 @@ function getStepVisual(op: string): StepVisual {
         color: '#10b981',
         bg: 'rgba(16, 185, 129, 0.14)',
       };
+    case 'sit_on':
+    case 'mate_top':
+    case 'align_xy':
+    case 'mate_concentric':
+    case 'mate_center':
+    case 'mate_flush':
+      return {
+        icon: <Link2 size={11} />,
+        color: '#38bdf8',
+        bg: 'rgba(56, 189, 248, 0.14)',
+      };
     case 'ref':
       return {
         icon: <Link2 size={11} />,
@@ -1387,7 +1399,7 @@ export const FeatureTree: React.FC<FeatureTreeProps> = ({
               </button>
             )}
 
-            {item.kind === 'part' && !onToggleHidePart && (
+            {item.kind === 'part' && (
               <button
                 type="button"
                 className="forma-ft-icon-btn"
@@ -1396,10 +1408,10 @@ export const FeatureTree: React.FC<FeatureTreeProps> = ({
                   const res = toggleSuppressPart(source, item.name);
                   onDeleteStep(res.code, `suppressed ${item.name}`);
                 }}
-                title={`Suppress ${item.name} (hide without deleting)`}
+                title={`Suppress ${item.name} (comment out in code without deleting)`}
                 aria-label={`Suppress ${item.name}`}
               >
-                <EyeOff size={11.5} />
+                <CircleSlash size={11.5} />
               </button>
             )}
 

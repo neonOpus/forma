@@ -30,7 +30,10 @@ import {
   type HexMeshData,
 } from './femMesher';
 import { computeMeshMassProperties } from './dfm';
-import { TriangleBvh } from './wallThickness';
+import {
+  computePartGeometryFingerprint,
+  getOrBuildTriangleBvh,
+} from './wallThickness';
 import type { TessellatedPart } from '../kernel/types';
 
 export interface FemSolveOptions extends MultiLoadFemOptions {
@@ -57,6 +60,8 @@ export interface PartFemSummary {
   iterations: number;
   converged: boolean;
   peakStressMPa: number;
+  /** True volume-weighted mean Von Mises stress across active elements (MPa) */
+  meanStressMPa: number;
   maxDeflectionMm: number;
   minSafetyFactor: number;
   verdict: StressVerdict;
@@ -68,7 +73,11 @@ export interface FemSolveReport {
   loadNewtons: number;
   loadDirection: LoadDirection;
   fixedSupport: FixedSupportFace;
+  /** Exact un-projected fixed boundary faces applied during the solve */
+  fixedFaces?: FemFaceId[];
   peakStressMPa: number;
+  /** True volume-weighted mean Von Mises stress across all parts (MPa) */
+  meanStressMPa?: number;
   maxDeflectionMm: number;
   minSafetyFactor: number;
   verdict: StressVerdict;
@@ -233,8 +242,13 @@ function classifyVerdict(minSafetyFactor: number): StressVerdict {
   return 'failure';
 }
 
-function toLegacyFixedSupport(face: FemFaceId): FixedSupportFace {
-  if (face === 'left' || face === 'bottom' || face === 'back') return face;
+function toLegacyFixedSupport(faces: FemFaceId[]): FixedSupportFace {
+  // Prefer any face already representable in the 3-face legacy enum without lossy projection
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    if (f === 'left' || f === 'bottom' || f === 'back') return f;
+  }
+  const face = faces[0] ?? 'bottom';
   if (face === 'right') return 'left';
   if (face === 'front') return 'back';
   return 'bottom';
@@ -919,53 +933,87 @@ function buildThermalFixedDofMask(
   return mask;
 }
 
-interface PartFemComputation {
-  summary: PartFemSummary;
-  vertexStresses: Float32Array;
-  vertexDisplacements: Float32Array;
+interface CachedFemTopology {
   mesh: HexMeshData;
-  appliedLoadNewtons: number;
+  cellToActiveElem: Int32Array;
+  elemIsConforming: Uint8Array;
+  conformingElemCount: number;
+  elemSolidFrac: Float64Array | null;
+  faceNodesMap: Record<FemFaceId, number[]>;
+  faceSelectionCache: Map<FemFaceId, FaceSelection>;
 }
 
-function solveSinglePartFem(
+interface CachedFemStiffness {
+  kePool: Float64Array;
+  elemKeOffset: Int32Array;
+  elemVolume: Float64Array;
+  blockK: Float64Array;
+}
+
+const FEM_CACHE_LIMIT = 32;
+const _femTopoCache = new Map<string, CachedFemTopology>();
+const _femStiffCache = new Map<string, CachedFemStiffness>();
+
+function lruGet<V>(map: Map<string, V>, key: string): V | undefined {
+  const val = map.get(key);
+  if (val !== undefined) {
+    map.delete(key);
+    map.set(key, val);
+  }
+  return val;
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, val: V, limit: number): void {
+  map.set(key, val);
+  if (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function getOrBuildFemTopology(
   part: TessellatedPart,
-  fixedFaces: FemFaceId[],
-  activeLoads: FemLoadItem[],
-  isLegacySingleLoad: boolean,
-  partMat: MaterialSpec,
+  partKey: string,
   density: FemMeshDensity | undefined,
   resolution: number | undefined,
   conforming: boolean,
-): PartFemComputation {
-  const pos = part.positions;
-  const idx = part.indices;
-  const posLen = pos ? pos.length : 0;
-  const vertCount = Math.floor(posLen / 3);
-  const vertexStresses = new Float32Array(vertCount);
-  const vertexDisplacements = new Float32Array(posLen);
+): { topoKey: string; topo: CachedFemTopology } {
+  const resolvedRes = clamp(
+    Math.round(resolution ?? DENSITY_TO_RES[density ?? 'medium']),
+    4,
+    24,
+  );
+  const topoKey = `${partKey}|${resolvedRes}|${conforming ? 1 : 0}`;
+  const cached = lruGet(_femTopoCache, topoKey);
+  if (cached) {
+    const reqDensity = density ?? inferDensityFromRes(resolvedRes);
+    if (cached.mesh.quality.density !== reqDensity) {
+      return {
+        topoKey,
+        topo: {
+          ...cached,
+          mesh: { ...cached.mesh, quality: { ...cached.mesh.quality, density: reqDensity } },
+        },
+      };
+    }
+    return { topoKey, topo: cached };
+  }
 
   const mesh = buildConformingHexMesh(part, { density, resolution, conforming });
   const elemCount = mesh.quality.elementCount;
   const nodeCount = mesh.quality.nodeCount;
 
-  if (vertCount === 0 || !idx || idx.length < 3 || elemCount === 0 || nodeCount === 0) {
-    return {
-      summary: {
-        partName: part.name,
-        elementCount: 0,
-        nodeCount: 0,
-        iterations: 0,
-        converged: true,
-        peakStressMPa: 0,
-        maxDeflectionMm: 0,
-        minSafetyFactor: 999,
-        verdict: 'safe',
-      },
-      vertexStresses,
-      vertexDisplacements,
+  if (elemCount === 0 || nodeCount === 0) {
+    const emptyTopo: CachedFemTopology = {
       mesh,
-      appliedLoadNewtons: 0,
+      cellToActiveElem: new Int32Array(0),
+      elemIsConforming: new Uint8Array(0),
+      conformingElemCount: 0,
+      elemSolidFrac: null,
+      faceNodesMap: { left: [], right: [], front: [], back: [], bottom: [], top: [] },
+      faceSelectionCache: new Map(),
     };
+    return { topoKey, topo: emptyTopo };
   }
 
   const { nx, ny, nz, hx, hy, hz, origin, elemNodes, elemGridCoords, nodeCoords, nodeGridCoords } = mesh;
@@ -973,7 +1021,6 @@ function solveSinglePartFem(
   const minY = origin[1];
   const minZ = origin[2];
   const strideZ = nx * ny;
-  const dofCount = nodeCount * 3;
 
   // Rebuild fast cell -> active element lookup for neighbor & interpolation queries
   const cellToActiveElem = new Int32Array(nx * ny * nz).fill(-1);
@@ -1012,7 +1059,7 @@ function solveSinglePartFem(
   }
 
   // 1b. Finite Cell Method (FCM) cut-cell solid-fraction integration for curved/hollow boundaries
-  //     Skipped cleanly in O(1) for axis-aligned boxes & prisms whose hex volume matches exact B-Rep volume.
+  //     Reuses the exact unified TriangleBvh built in femMesher (zero extra BVH build!).
   const regularVol = hx * hy * hz;
   const massProps = computeMeshMassProperties(part);
   const hasValidBrepVol = !massProps.usedFallback && massProps.volumeMm3 > 1e-6;
@@ -1024,7 +1071,7 @@ function solveSinglePartFem(
 
   let elemSolidFrac: Float64Array | null = null;
   if (needsFcm) {
-    const bvh = new TriangleBvh(pos, idx);
+    const bvh = getOrBuildTriangleBvh(part);
     if (bvh.triCount > 0) {
       const rawFrac = new Float64Array(elemCount);
       const isBoundaryNode = mesh.isBoundaryNode;
@@ -1077,8 +1124,6 @@ function solveSinglePartFem(
         if (frac < 1.0 - 1e-6) hasPartialCut = true;
       }
 
-      // Apply FCM only when sub-cell sampling resolves the solid volume meaningfully
-      // (avoids zeroing out ultra-thin sub-voxel sheets thinner than the 3x3x3 sub-grid)
       if (hasPartialCut && estSolidVol >= 0.25 * massProps.volumeMm3) {
         elemSolidFrac = new Float64Array(elemCount);
         for (let e = 0; e < elemCount; e++) {
@@ -1088,108 +1133,7 @@ function solveSinglePartFem(
     }
   }
 
-  // 2. Material constitutive properties & thermal expansion coefficient
-  const youngsModulusMPa = partMat.youngsModulusGPa * 1000;
-  const { l2m, lam, mu } = computeLameParams(youngsModulusMPa, partMat.poissonRatio);
-
-  let totalDeltaTempC = 0;
-  for (let i = 0; i < activeLoads.length; i++) {
-    const l = activeLoads[i];
-    if (l.kind === 'thermal' && Number.isFinite(l.deltaTempC)) {
-      totalDeltaTempC += l.deltaTempC;
-    }
-  }
-  const hasThermal = Math.abs(totalDeltaTempC) > 1e-9;
-  const alpha = (MATERIAL_CTE_PPM_PER_C[partMat.id] ?? 23.1) * 1e-6;
-  const epsTh = alpha * totalDeltaTempC;
-  const sigmaTh = (3 * lam + 2 * mu) * epsTh;
-
-  // 3. Assemble element stiffness pool (slot 0 = regular brick template; slots 1..K = custom/conforming/cut elements)
-  //    plus exact element volumes and thermoelastic nodal force vector fThermal
-  let customKeCount = conformingElemCount;
-  if (elemSolidFrac) {
-    for (let e = 0; e < elemCount; e++) {
-      if (!elemIsConforming[e] && elemSolidFrac[e] < 1.0 - 1e-9) {
-        customKeCount++;
-      }
-    }
-  }
-
-  const kePool = new Float64Array((1 + customKeCount) * 576);
-  const elemKeOffset = new Int32Array(elemCount);
-  const elemVolume = new Float64Array(elemCount);
-
-  buildRegularH8Ke(kePool, hx, hy, hz, l2m, lam, mu);
-
-  const fThermal = hasThermal ? new Float64Array(dofCount) : null;
-  const fThRegX = 0.25 * hy * hz * sigmaTh;
-  const fThRegY = 0.25 * hx * hz * sigmaTh;
-  const fThRegZ = 0.25 * hx * hy * sigmaTh;
-
-  const gradX = new Float64Array(8);
-  const gradY = new Float64Array(8);
-  const gradZ = new Float64Array(8);
-
-  let nextSlot = 1;
-  for (let e = 0; e < elemCount; e++) {
-    const sf = elemSolidFrac ? elemSolidFrac[e] : 1.0;
-    if (elemIsConforming[e]) {
-      const baseOff = nextSlot * 576;
-      nextSlot++;
-      elemKeOffset[e] = baseOff;
-      const vol = buildConformingH8Element(
-        e,
-        elemNodes,
-        nodeCoords,
-        kePool,
-        baseOff,
-        l2m,
-        lam,
-        mu,
-        sigmaTh,
-        fThermal,
-        gradX,
-        gradY,
-        gradZ,
-        sf,
-      );
-      elemVolume[e] = vol > 1e-18 ? vol : regularVol * sf;
-    } else if (sf < 1.0 - 1e-9) {
-      const baseOff = nextSlot * 576;
-      nextSlot++;
-      elemKeOffset[e] = baseOff;
-      for (let k = 0; k < 576; k++) {
-        kePool[baseOff + k] = kePool[k] * sf;
-      }
-      elemVolume[e] = regularVol * sf;
-      if (fThermal) {
-        const eOff = e * 8;
-        const fx = fThRegX * sf;
-        const fy = fThRegY * sf;
-        const fz = fThRegZ * sf;
-        for (let a = 0; a < 8; a++) {
-          const d = elemNodes[eOff + a] * 3;
-          fThermal[d] += H8_XI[a] * fx;
-          fThermal[d + 1] += H8_ETA[a] * fy;
-          fThermal[d + 2] += H8_ZETA[a] * fz;
-        }
-      }
-    } else {
-      elemKeOffset[e] = 0;
-      elemVolume[e] = regularVol;
-      if (fThermal) {
-        const eOff = e * 8;
-        for (let a = 0; a < 8; a++) {
-          const d = elemNodes[eOff + a] * 3;
-          fThermal[d] += H8_XI[a] * fThRegX;
-          fThermal[d + 1] += H8_ETA[a] * fThRegY;
-          fThermal[d + 2] += H8_ZETA[a] * fThRegZ;
-        }
-      }
-    }
-  }
-
-  // 4. Identify bounding face node sets & exposed face tributary areas
+  // 4. Identify bounding face node sets
   let minNodeIx = nx + 1, maxNodeIx = -1;
   let minNodeIy = ny + 1, maxNodeIy = -1;
   let minNodeIz = nz + 1, maxNodeIz = -1;
@@ -1229,7 +1173,334 @@ function solveSinglePartFem(
     if (iz === maxNodeIz) faceNodesMap.top.push(n);
   }
 
-  const faceSelectionCache = new Map<FemFaceId, FaceSelection>();
+  const topo: CachedFemTopology = {
+    mesh,
+    cellToActiveElem,
+    elemIsConforming,
+    conformingElemCount,
+    elemSolidFrac,
+    faceNodesMap,
+    faceSelectionCache: new Map(),
+  };
+  lruSet(_femTopoCache, topoKey, topo, FEM_CACHE_LIMIT);
+  return { topoKey, topo };
+}
+
+function getOrBuildFemStiffness(
+  topoKey: string,
+  topo: CachedFemTopology,
+  youngsModulusMPa: number,
+  poissonRatio: number,
+  l2m: number,
+  lam: number,
+  mu: number,
+): CachedFemStiffness {
+  const stiffKey = `${topoKey}|${youngsModulusMPa}|${poissonRatio}`;
+  const cached = lruGet(_femStiffCache, stiffKey);
+  if (cached) return cached;
+
+  const { mesh, elemIsConforming, conformingElemCount, elemSolidFrac } = topo;
+  const { hx, hy, hz, elemNodes, nodeCoords } = mesh;
+  const elemCount = mesh.quality.elementCount;
+  const nodeCount = mesh.quality.nodeCount;
+  const regularVol = hx * hy * hz;
+
+  let customKeCount = conformingElemCount;
+  if (elemSolidFrac) {
+    for (let e = 0; e < elemCount; e++) {
+      if (!elemIsConforming[e] && elemSolidFrac[e] < 1.0 - 1e-9) {
+        customKeCount++;
+      }
+    }
+  }
+
+  const kePool = new Float64Array((1 + customKeCount) * 576);
+  const elemKeOffset = new Int32Array(elemCount);
+  const elemVolume = new Float64Array(elemCount);
+
+  buildRegularH8Ke(kePool, hx, hy, hz, l2m, lam, mu);
+
+  const gradX = new Float64Array(8);
+  const gradY = new Float64Array(8);
+  const gradZ = new Float64Array(8);
+
+  let nextSlot = 1;
+  for (let e = 0; e < elemCount; e++) {
+    const sf = elemSolidFrac ? elemSolidFrac[e] : 1.0;
+    if (elemIsConforming[e]) {
+      const baseOff = nextSlot * 576;
+      nextSlot++;
+      elemKeOffset[e] = baseOff;
+      const vol = buildConformingH8Element(
+        e,
+        elemNodes,
+        nodeCoords,
+        kePool,
+        baseOff,
+        l2m,
+        lam,
+        mu,
+        0,
+        null,
+        gradX,
+        gradY,
+        gradZ,
+        sf,
+      );
+      elemVolume[e] = vol > 1e-18 ? vol : regularVol * sf;
+    } else if (sf < 1.0 - 1e-9) {
+      const baseOff = nextSlot * 576;
+      nextSlot++;
+      elemKeOffset[e] = baseOff;
+      for (let k = 0; k < 576; k++) {
+        kePool[baseOff + k] = kePool[k] * sf;
+      }
+      elemVolume[e] = regularVol * sf;
+    } else {
+      elemKeOffset[e] = 0;
+      elemVolume[e] = regularVol;
+    }
+  }
+
+  // Assemble global 3x3 nodal diagonal stiffness blocks ONCE (cached alongside Ke pool)
+  const blockK = new Float64Array(nodeCount * 6);
+  const regBlocks = new Float64Array(8 * 6);
+  for (let a = 0; a < 8; a++) {
+    const r0 = a * 3;
+    const bOff = a * 6;
+    regBlocks[bOff] = kePool[r0 * 24 + r0];
+    regBlocks[bOff + 1] = kePool[r0 * 24 + r0 + 1];
+    regBlocks[bOff + 2] = kePool[r0 * 24 + r0 + 2];
+    regBlocks[bOff + 3] = kePool[(r0 + 1) * 24 + r0 + 1];
+    regBlocks[bOff + 4] = kePool[(r0 + 1) * 24 + r0 + 2];
+    regBlocks[bOff + 5] = kePool[(r0 + 2) * 24 + r0 + 2];
+  }
+
+  for (let e = 0; e < elemCount; e++) {
+    const eOff = e * 8;
+    const keBase = elemKeOffset[e];
+    if (keBase === 0) {
+      for (let a = 0; a < 8; a++) {
+        const nbOff = elemNodes[eOff + a] * 6;
+        const kbOff = a * 6;
+        blockK[nbOff] += regBlocks[kbOff];
+        blockK[nbOff + 1] += regBlocks[kbOff + 1];
+        blockK[nbOff + 2] += regBlocks[kbOff + 2];
+        blockK[nbOff + 3] += regBlocks[kbOff + 3];
+        blockK[nbOff + 4] += regBlocks[kbOff + 4];
+        blockK[nbOff + 5] += regBlocks[kbOff + 5];
+      }
+    } else {
+      for (let a = 0; a < 8; a++) {
+        const nbOff = elemNodes[eOff + a] * 6;
+        const r0 = a * 3;
+        blockK[nbOff] += kePool[keBase + r0 * 24 + r0];
+        blockK[nbOff + 1] += kePool[keBase + r0 * 24 + r0 + 1];
+        blockK[nbOff + 2] += kePool[keBase + r0 * 24 + r0 + 2];
+        blockK[nbOff + 3] += kePool[keBase + (r0 + 1) * 24 + r0 + 1];
+        blockK[nbOff + 4] += kePool[keBase + (r0 + 1) * 24 + r0 + 2];
+        blockK[nbOff + 5] += kePool[keBase + (r0 + 2) * 24 + r0 + 2];
+      }
+    }
+  }
+
+  const stiff: CachedFemStiffness = { kePool, elemKeOffset, elemVolume, blockK };
+  lruSet(_femStiffCache, stiffKey, stiff, FEM_CACHE_LIMIT);
+  return stiff;
+}
+
+function assembleThermalLoadVector(
+  topo: CachedFemTopology,
+  sigmaTh: number,
+): Float64Array {
+  const { mesh, elemIsConforming, elemSolidFrac } = topo;
+  const { hx, hy, hz, elemNodes, nodeCoords } = mesh;
+  const elemCount = mesh.quality.elementCount;
+  const dofCount = mesh.quality.nodeCount * 3;
+  const fThermal = new Float64Array(dofCount);
+
+  const fThRegX = 0.25 * hy * hz * sigmaTh;
+  const fThRegY = 0.25 * hx * hz * sigmaTh;
+  const fThRegZ = 0.25 * hx * hy * sigmaTh;
+
+  const ex = new Float64Array(8);
+  const ey = new Float64Array(8);
+  const ez = new Float64Array(8);
+
+  for (let e = 0; e < elemCount; e++) {
+    const sf = elemSolidFrac ? elemSolidFrac[e] : 1.0;
+    const eOff = e * 8;
+    if (!elemIsConforming[e]) {
+      const fx = fThRegX * sf;
+      const fy = fThRegY * sf;
+      const fz = fThRegZ * sf;
+      for (let a = 0; a < 8; a++) {
+        const d = elemNodes[eOff + a] * 3;
+        fThermal[d] += H8_XI[a] * fx;
+        fThermal[d + 1] += H8_ETA[a] * fy;
+        fThermal[d + 2] += H8_ZETA[a] * fz;
+      }
+      continue;
+    }
+
+    for (let a = 0; a < 8; a++) {
+      const o = elemNodes[eOff + a] * 3;
+      ex[a] = nodeCoords[o];
+      ey[a] = nodeCoords[o + 1];
+      ez[a] = nodeCoords[o + 2];
+    }
+
+    for (let gp = 0; gp < 8; gp++) {
+      const g = gp * 24;
+      let j00 = 0, j01 = 0, j02 = 0;
+      let j10 = 0, j11 = 0, j12 = 0;
+      let j20 = 0, j21 = 0, j22 = 0;
+
+      for (let a = 0; a < 8; a++) {
+        const o = g + a * 3;
+        const dXi = GAUSS_DN_NAT[o];
+        const dEta = GAUSS_DN_NAT[o + 1];
+        const dZeta = GAUSS_DN_NAT[o + 2];
+        const xa = ex[a], ya = ey[a], za = ez[a];
+        j00 += dXi * xa; j01 += dXi * ya; j02 += dXi * za;
+        j10 += dEta * xa; j11 += dEta * ya; j12 += dEta * za;
+        j20 += dZeta * xa; j21 += dZeta * ya; j22 += dZeta * za;
+      }
+
+      const c00 = j11 * j22 - j12 * j21;
+      const c01 = j12 * j20 - j10 * j22;
+      const c02 = j10 * j21 - j11 * j20;
+      const c10 = j02 * j21 - j01 * j22;
+      const c11 = j00 * j22 - j02 * j20;
+      const c12 = j01 * j20 - j00 * j21;
+      const c20 = j01 * j12 - j02 * j11;
+      const c21 = j02 * j10 - j00 * j12;
+      const c22 = j00 * j11 - j01 * j10;
+
+      const detJ = j00 * c00 + j01 * c01 + j02 * c02;
+      if (detJ <= 1e-18) continue;
+
+      const invDet = 1 / detJ;
+      const i00 = c00 * invDet, i01 = c10 * invDet, i02 = c20 * invDet;
+      const i10 = c01 * invDet, i11 = c11 * invDet, i12 = c21 * invDet;
+      const i20 = c02 * invDet, i21 = c12 * invDet, i22 = c22 * invDet;
+      const w = sigmaTh * detJ * sf;
+
+      for (let a = 0; a < 8; a++) {
+        const o = g + a * 3;
+        const dXi = GAUSS_DN_NAT[o];
+        const dEta = GAUSS_DN_NAT[o + 1];
+        const dZeta = GAUSS_DN_NAT[o + 2];
+        const d = elemNodes[eOff + a] * 3;
+        fThermal[d] += (i00 * dXi + i01 * dEta + i02 * dZeta) * w;
+        fThermal[d + 1] += (i10 * dXi + i11 * dEta + i12 * dZeta) * w;
+        fThermal[d + 2] += (i20 * dXi + i21 * dEta + i22 * dZeta) * w;
+      }
+    }
+  }
+
+  return fThermal;
+}
+
+interface PartFemComputation {
+  summary: PartFemSummary;
+  vertexStresses: Float32Array;
+  vertexDisplacements: Float32Array;
+  mesh: HexMeshData;
+  appliedLoadNewtons: number;
+  solidVolumeMm3: number;
+}
+
+function solveSinglePartFem(
+  part: TessellatedPart,
+  fixedFaces: FemFaceId[],
+  activeLoads: FemLoadItem[],
+  isLegacySingleLoad: boolean,
+  partMat: MaterialSpec,
+  density: FemMeshDensity | undefined,
+  resolution: number | undefined,
+  conforming: boolean,
+): PartFemComputation {
+  const pos = part.positions;
+  const idx = part.indices;
+  const posLen = pos ? pos.length : 0;
+  const vertCount = Math.floor(posLen / 3);
+  const vertexStresses = new Float32Array(vertCount);
+  const vertexDisplacements = new Float32Array(posLen);
+
+  const partKey = computePartGeometryFingerprint(part, false);
+  const { topoKey, topo } = getOrBuildFemTopology(
+    part,
+    partKey,
+    density,
+    resolution,
+    conforming,
+  );
+  const mesh = topo.mesh;
+  const elemCount = mesh.quality.elementCount;
+  const nodeCount = mesh.quality.nodeCount;
+
+  if (vertCount === 0 || !idx || idx.length < 3 || elemCount === 0 || nodeCount === 0) {
+    return {
+      summary: {
+        partName: part.name,
+        elementCount: 0,
+        nodeCount: 0,
+        iterations: 0,
+        converged: true,
+        peakStressMPa: 0,
+        meanStressMPa: 0,
+        maxDeflectionMm: 0,
+        minSafetyFactor: 999,
+        verdict: 'safe',
+      },
+      vertexStresses,
+      vertexDisplacements,
+      mesh,
+      appliedLoadNewtons: 0,
+      solidVolumeMm3: 0,
+    };
+  }
+
+  const { nx, ny, nz, hx, hy, hz, origin, elemNodes, elemGridCoords, nodeCoords, nodeGridCoords } = mesh;
+  const minX = origin[0];
+  const minY = origin[1];
+  const minZ = origin[2];
+  const strideZ = nx * ny;
+  const dofCount = nodeCount * 3;
+  const { cellToActiveElem, elemIsConforming, elemSolidFrac, faceNodesMap, faceSelectionCache } = topo;
+
+  // 2. Material constitutive properties & thermal expansion coefficient
+  const youngsModulusMPa = partMat.youngsModulusGPa * 1000;
+  const { l2m, lam, mu } = computeLameParams(youngsModulusMPa, partMat.poissonRatio);
+
+  let totalDeltaTempC = 0;
+  for (let i = 0; i < activeLoads.length; i++) {
+    const l = activeLoads[i];
+    if (l.kind === 'thermal' && Number.isFinite(l.deltaTempC)) {
+      totalDeltaTempC += l.deltaTempC;
+    }
+  }
+  const hasThermal = Math.abs(totalDeltaTempC) > 1e-9;
+  const alpha = (MATERIAL_CTE_PPM_PER_C[partMat.id] ?? 23.1) * 1e-6;
+  const epsTh = alpha * totalDeltaTempC;
+  const sigmaTh = (3 * lam + 2 * mu) * epsTh;
+
+  // 3. Retrieve cached stiffness pool, volumes & 3x3 block-Jacobi preconditioner blocks
+  const { kePool, elemKeOffset, elemVolume, blockK } = getOrBuildFemStiffness(
+    topoKey,
+    topo,
+    youngsModulusMPa,
+    partMat.poissonRatio,
+    l2m,
+    lam,
+    mu,
+  );
+  const fThermal = hasThermal ? assembleThermalLoadVector(topo, sigmaTh) : null;
+  const gradX = new Float64Array(8);
+  const gradY = new Float64Array(8);
+  const gradZ = new Float64Array(8);
+
   const getFaceSelection = (face: FemFaceId): FaceSelection => {
     const cached = faceSelectionCache.get(face);
     if (cached) return cached;
@@ -1617,51 +1888,11 @@ function solveSinglePartFem(
     }
   }
 
-  // 7. Assemble global 3x3 nodal diagonal stiffness blocks ONCE (shared across mech & thermal solves)
-  const blockK = new Float64Array(nodeCount * 6);
-  const regBlocks = new Float64Array(8 * 6);
-  for (let a = 0; a < 8; a++) {
-    const r0 = a * 3;
-    const bOff = a * 6;
-    regBlocks[bOff] = kePool[r0 * 24 + r0];
-    regBlocks[bOff + 1] = kePool[r0 * 24 + r0 + 1];
-    regBlocks[bOff + 2] = kePool[r0 * 24 + r0 + 2];
-    regBlocks[bOff + 3] = kePool[(r0 + 1) * 24 + r0 + 1];
-    regBlocks[bOff + 4] = kePool[(r0 + 1) * 24 + r0 + 2];
-    regBlocks[bOff + 5] = kePool[(r0 + 2) * 24 + r0 + 2];
-  }
-
-  for (let e = 0; e < elemCount; e++) {
-    const eOff = e * 8;
-    const keBase = elemKeOffset[e];
-    if (keBase === 0) {
-      for (let a = 0; a < 8; a++) {
-        const nbOff = elemNodes[eOff + a] * 6;
-        const kbOff = a * 6;
-        blockK[nbOff] += regBlocks[kbOff];
-        blockK[nbOff + 1] += regBlocks[kbOff + 1];
-        blockK[nbOff + 2] += regBlocks[kbOff + 2];
-        blockK[nbOff + 3] += regBlocks[kbOff + 3];
-        blockK[nbOff + 4] += regBlocks[kbOff + 4];
-        blockK[nbOff + 5] += regBlocks[kbOff + 5];
-      }
-    } else {
-      for (let a = 0; a < 8; a++) {
-        const nbOff = elemNodes[eOff + a] * 6;
-        const r0 = a * 3;
-        blockK[nbOff] += kePool[keBase + r0 * 24 + r0];
-        blockK[nbOff + 1] += kePool[keBase + r0 * 24 + r0 + 1];
-        blockK[nbOff + 2] += kePool[keBase + r0 * 24 + r0 + 2];
-        blockK[nbOff + 3] += kePool[keBase + (r0 + 1) * 24 + r0 + 1];
-        blockK[nbOff + 4] += kePool[keBase + (r0 + 1) * 24 + r0 + 2];
-        blockK[nbOff + 5] += kePool[keBase + (r0 + 2) * 24 + r0 + 2];
-      }
-    }
-  }
-
   // 8. Solve linear elasticity system(s) via Block-Jacobi PCG & superpose u = u_mech + u_thermal
-  const maxIterMech = elemCount <= 400 ? 1500 : elemCount <= 1000 ? 800 : 400;
-  const maxIterThermal = elemCount <= 500 ? 2000 : elemCount <= 1200 ? 1000 : 600;
+  // Condition number of 3D elasticity grows as O(h^-2) ~ O(elemCount^(2/3)), so PCG iteration
+  // budget scales UPWARD with sqrt(elemCount) while exiting immediately on relative residual tol.
+  const maxIterMech = Math.min(2500, Math.max(800, Math.round(600 + Math.sqrt(elemCount) * 35)));
+  const maxIterThermal = Math.min(3000, Math.max(1000, Math.round(800 + Math.sqrt(elemCount) * 45)));
 
   let hasMechLoad = false;
   for (let i = 0; i < dofCount; i++) {
@@ -1763,6 +1994,11 @@ function solveSinglePartFem(
   const gpTzx = new Float64Array(8);
 
   const twoMu = 2 * mu;
+  let vmVolSum = 0;
+  let solidVolSum = 0;
+  let fallbackVmVolSum = 0;
+  let fallbackVolSum = 0;
+
   for (let e = 0; e < elemCount; e++) {
     const eOff = e * 8;
     for (let a = 0; a < 8; a++) {
@@ -1891,8 +2127,34 @@ function solveSinglePartFem(
     }
 
     // Extrapolate 6 Cauchy stress components from the 8 Gauss points to the 8 corner nodes
+    // and accumulate true volumetric element mean Von Mises stress.
     const elemW = elemSolidFrac ? elemSolidFrac[e] : 1.0;
     const isPhysSolidElem = !elemSolidFrac || elemW > FCM_MIN_SOLID_FRAC + 1e-6;
+    let gpVmSum = 0;
+    for (let gp = 0; gp < 8; gp++) {
+      const sxx = gpSxx[gp];
+      const syy = gpSyy[gp];
+      const szz = gpSzz[gp];
+      const txy = gpTxy[gp];
+      const tyz = gpTyz[gp];
+      const tzx = gpTzx[gp];
+      const d1 = sxx - syy;
+      const d2 = syy - szz;
+      const d3 = szz - sxx;
+      const vmGp = Math.sqrt(
+        0.5 * (d1 * d1 + d2 * d2 + d3 * d3 + 6 * (txy * txy + tyz * tyz + tzx * tzx)),
+      );
+      if (Number.isFinite(vmGp)) gpVmSum += vmGp;
+    }
+    const elemMeanVm = gpVmSum * 0.125;
+    const eVol = elemVolume[e] > 0 ? elemVolume[e] : 1e-9;
+    fallbackVmVolSum += elemMeanVm * eVol;
+    fallbackVolSum += eVol;
+    if (isPhysSolidElem) {
+      vmVolSum += elemMeanVm * eVol;
+      solidVolSum += eVol;
+    }
+
     for (let a = 0; a < 8; a++) {
       const n = elemNodes[eOff + a];
       const wOff = a * 8;
@@ -2087,6 +2349,14 @@ function solveSinglePartFem(
     vertexStresses[v] = Number.isFinite(vm) ? vm : 0;
   }
 
+  const meanStressRaw =
+    solidVolSum > 1e-18
+      ? vmVolSum / solidVolSum
+      : fallbackVolSum > 1e-18
+        ? fallbackVmVolSum / fallbackVolSum
+        : 0;
+  const meanStressMPa = Number.isFinite(meanStressRaw) ? meanStressRaw : 0;
+
   const yieldStrengthMPa = partMat.yieldStrengthMPa;
   const minSafetyFactor = peakStressMPa > 1e-9 ? yieldStrengthMPa / peakStressMPa : 999;
 
@@ -2098,6 +2368,7 @@ function solveSinglePartFem(
       iterations,
       converged,
       peakStressMPa: Number.isFinite(peakStressMPa) ? peakStressMPa : 0,
+      meanStressMPa,
       maxDeflectionMm: Number.isFinite(maxDeflectionMm) ? maxDeflectionMm : 0,
       minSafetyFactor: Number.isFinite(minSafetyFactor) ? minSafetyFactor : 999,
       verdict: classifyVerdict(minSafetyFactor),
@@ -2106,6 +2377,7 @@ function solveSinglePartFem(
     vertexDisplacements,
     mesh,
     appliedLoadNewtons,
+    solidVolumeMm3: solidVolSum > 1e-18 ? solidVolSum : fallbackVolSum,
   };
 }
 
@@ -2128,7 +2400,7 @@ export function solveVoxelFem(
       ? opts.fixedFaces
       : [opts.fixedSupport ?? 'bottom'];
   const fixedFaces = Array.from(new Set(rawFixed));
-  const legacyFixedSupport = toLegacyFixedSupport(opts.fixedSupport ?? fixedFaces[0]);
+  const legacyFixedSupport = toLegacyFixedSupport(fixedFaces);
   const legacyLoadDirection: LoadDirection = opts.loadDirection ?? '-Z';
 
   // Resolve mesh density, resolution override, and conforming mode
@@ -2188,7 +2460,9 @@ export function solveVoxelFem(
       loadNewtons: legacyLoadNewtons,
       loadDirection: legacyLoadDirection,
       fixedSupport: legacyFixedSupport,
+      fixedFaces,
       peakStressMPa: 0,
+      meanStressMPa: 0,
       maxDeflectionMm: 0,
       minSafetyFactor: 999,
       verdict: 'safe',
@@ -2225,6 +2499,8 @@ export function solveVoxelFem(
   });
 
   let peakStressMPa = 0;
+  let weightedMeanStressSum = 0;
+  let totalSolidVolSum = 0;
   let maxDeflectionMm = 0;
   let minSafetyFactor = Infinity;
   let elementCount = 0;
@@ -2245,6 +2521,10 @@ export function solveVoxelFem(
     const s = comp.summary;
     const mq = comp.mesh.quality;
     if (s.peakStressMPa > peakStressMPa) peakStressMPa = s.peakStressMPa;
+    if (comp.solidVolumeMm3 > 0) {
+      weightedMeanStressSum += s.meanStressMPa * comp.solidVolumeMm3;
+      totalSolidVolSum += comp.solidVolumeMm3;
+    }
     if (s.maxDeflectionMm > maxDeflectionMm) maxDeflectionMm = s.maxDeflectionMm;
     if (s.minSafetyFactor < minSafetyFactor) minSafetyFactor = s.minSafetyFactor;
     elementCount += s.elementCount;
@@ -2310,13 +2590,18 @@ export function solveVoxelFem(
   const reportLoadNewtons =
     opts.loadNewtons !== undefined ? legacyLoadNewtons : totalAppliedN;
 
+  const reportMeanStressMPa =
+    totalSolidVolSum > 1e-18 ? weightedMeanStressSum / totalSolidVolSum : 0;
+
   return {
     materialId: fallbackMat.id,
     yieldStrengthMPa,
     loadNewtons: reportLoadNewtons,
     loadDirection: legacyLoadDirection,
     fixedSupport: legacyFixedSupport,
+    fixedFaces,
     peakStressMPa,
+    meanStressMPa: Number.isFinite(reportMeanStressMPa) ? reportMeanStressMPa : 0,
     maxDeflectionMm,
     minSafetyFactor,
     verdict: classifyVerdict(minSafetyFactor),

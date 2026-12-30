@@ -165,22 +165,18 @@ export interface SweepOptions {
 // Internal Geometry & Memory Hygiene Helpers
 // ---------------------------------------------------------------------------
 
-function safeDelete(obj: { delete?: () => void } | null | undefined): void {
-  if (!obj) return;
+function safeDelete(obj: unknown): void {
+  if (!obj || typeof obj !== 'object') return;
   try {
-    obj.delete?.();
+    (obj as { delete?: () => void }).delete?.();
   } catch {
     // Already deleted or owned by OCCT scope
   }
 }
 
 function safeBoolean(op: 'fuse' | 'cut' | 'intersect', a: Shape3D, b: Shape3D): Shape3D {
-  try {
-    if (op === 'fuse') return a.fuse(b);
-    if (op === 'cut') return a.cut(b);
-    return a.intersect(b) as Shape3D;
-  } catch {
-    const oc = getOC();
+  const oc = getOC();
+  const runOp = (simplify: boolean): Shape3D => {
     const progress = new oc.Message_ProgressRange_1();
     const builder =
       op === 'fuse'
@@ -190,11 +186,19 @@ function safeBoolean(op: 'fuse' | 'cut' | 'intersect', a: Shape3D, b: Shape3D): 
           : new oc.BRepAlgoAPI_Common_3(a.wrapped, b.wrapped, progress);
     try {
       builder.Build(progress);
+      if (simplify) {
+        builder.SimplifyResult(true, true, 1e-3);
+      }
       return cast(builder.Shape()) as Shape3D;
     } finally {
       safeDelete(builder);
       safeDelete(progress);
     }
+  };
+  try {
+    return runOp(true);
+  } catch {
+    return runOp(false);
   }
 }
 
@@ -305,6 +309,8 @@ function makeChamferedHexPrism(
   const hexDrawing = drawPolysides(rOut, 6);
   const hexSketch = hexDrawing.sketchOnPlane('XY') as Sketch;
   const hexPrism = hexSketch.extrude(height) as Shape3D;
+  safeDelete(hexSketch);
+  safeDelete(hexDrawing);
 
   const crownPen = chamferBottom
     ? draw([0, 0])
@@ -323,6 +329,8 @@ function makeChamferedHexPrism(
 
   const crownSketch = crownPen.sketchOnPlane('XZ') as Sketch;
   const crownSolid = crownSketch.revolve([0, 0, 1]);
+  safeDelete(crownSketch);
+  safeDelete(crownPen);
 
   try {
     return safeBoolean('intersect', hexPrism, crownSolid);
@@ -470,13 +478,113 @@ export function makeSpurGear(opts: SpurGearOptions = {}): Shape3D {
     }
   }
 
+  // Fast direct OCCT B-Rep polygon wire + optional inner circular bore wire + single MakePrism:
+  // eliminates replicad draw()/sketchOnPlane() GCWithScope leaks AND avoids 3D boolean cut!
+  const oc = getOC();
+  const wireBuilder = new oc.BRepBuilderAPI_MakeWire_1();
+  const nPts = rawPts.length;
+  const ocPts: Array<InstanceType<typeof oc.gp_Pnt_3>> = new Array(nPts);
+  let outerWire: ReturnType<typeof wireBuilder.Wire> | null = null;
+  let faceBuilder: InstanceType<typeof oc.BRepBuilderAPI_MakeFace_15> | null = null;
+  let gearFace: ReturnType<InstanceType<typeof oc.BRepBuilderAPI_MakeFace_15>['Face']> | null = null;
+  let extrudeVec: InstanceType<typeof oc.gp_Vec_4> | null = null;
+  let prismBuilder: InstanceType<typeof oc.BRepPrimAPI_MakePrism_1> | null = null;
+
+  // Optional inner bore wire handles (deleted in finally)
+  let boreOrigin: InstanceType<typeof oc.gp_Pnt_3> | null = null;
+  let boreDir: InstanceType<typeof oc.gp_Dir_4> | null = null;
+  let boreAx2: InstanceType<typeof oc.gp_Ax2_3> | null = null;
+  let boreCirc: InstanceType<typeof oc.gp_Circ_2> | null = null;
+  let boreEdgeBuilder: InstanceType<typeof oc.BRepBuilderAPI_MakeEdge_8> | null = null;
+  let boreEdge: ReturnType<InstanceType<typeof oc.BRepBuilderAPI_MakeEdge_8>['Edge']> | null = null;
+  let boreWireBuilder: InstanceType<typeof oc.BRepBuilderAPI_MakeWire_2> | null = null;
+  let boreWire: ReturnType<InstanceType<typeof oc.BRepBuilderAPI_MakeWire_2>['Wire']> | null = null;
+
+  try {
+    for (let i = 0; i < nPts; i++) {
+      ocPts[i] = new oc.gp_Pnt_3(rawPts[i][0], rawPts[i][1], 0);
+    }
+    for (let i = 0; i < nPts; i++) {
+      const p0 = ocPts[i];
+      const p1 = ocPts[(i + 1) % nPts];
+      const edgeMaker = new oc.BRepBuilderAPI_MakeEdge_3(p0, p1);
+      try {
+        if (edgeMaker.IsDone()) {
+          const edge = edgeMaker.Edge();
+          try {
+            wireBuilder.Add_1(edge);
+          } finally {
+            safeDelete(edge);
+          }
+        }
+      } finally {
+        safeDelete(edgeMaker);
+      }
+    }
+
+    if (wireBuilder.IsDone()) {
+      outerWire = wireBuilder.Wire();
+      faceBuilder = new oc.BRepBuilderAPI_MakeFace_15(outerWire, true);
+      if (boreD > 0) {
+        boreOrigin = new oc.gp_Pnt_3(0, 0, 0);
+        boreDir = new oc.gp_Dir_4(0, 0, 1);
+        boreAx2 = new oc.gp_Ax2_3(boreOrigin, boreDir);
+        boreCirc = new oc.gp_Circ_2(boreAx2, boreD * 0.5);
+        boreEdgeBuilder = new oc.BRepBuilderAPI_MakeEdge_8(boreCirc);
+        boreEdge = boreEdgeBuilder.Edge();
+        boreWireBuilder = new oc.BRepBuilderAPI_MakeWire_2(boreEdge);
+        boreWire = boreWireBuilder.Wire();
+        // Reverse inner circular wire to CW so it defines a through-bore hole on the +Z planar face
+        boreWire.Reverse();
+        faceBuilder.Add(boreWire);
+      }
+      if (faceBuilder.IsDone()) {
+        gearFace = faceBuilder.Face();
+        extrudeVec = new oc.gp_Vec_4(0, 0, thickness);
+        prismBuilder = new oc.BRepPrimAPI_MakePrism_1(gearFace, extrudeVec, false, true);
+        if (prismBuilder.IsDone()) {
+          const directGear = cast(prismBuilder.Shape()) as Shape3D;
+          if (directGear && !directGear.isNull) {
+            return directGear;
+          }
+          safeDelete(directGear);
+        }
+      }
+    }
+  } catch {
+    // Fall through to replicad draw/extrude fallback below
+  } finally {
+    safeDelete(prismBuilder);
+    safeDelete(extrudeVec);
+    safeDelete(gearFace);
+    safeDelete(faceBuilder);
+    safeDelete(boreWire);
+    safeDelete(boreWireBuilder);
+    safeDelete(boreEdge);
+    safeDelete(boreEdgeBuilder);
+    safeDelete(boreCirc);
+    safeDelete(boreAx2);
+    safeDelete(boreDir);
+    safeDelete(boreOrigin);
+    safeDelete(outerWire);
+    for (let i = 0; i < ocPts.length; i++) safeDelete(ocPts[i]);
+    safeDelete(wireBuilder);
+  }
+
+  // Fallback path if direct OCCT wire/prism ever declines
   let pen = draw(rawPts[0]);
   for (let i = 1; i < rawPts.length; i++) {
     pen = pen.lineTo(rawPts[i]);
   }
   const gearDrawing = pen.close();
   const sketch = gearDrawing.sketchOnPlane('XY') as Sketch;
-  const body = sketch.extrude(thickness) as Shape3D;
+  let body: Shape3D;
+  try {
+    body = sketch.extrude(thickness) as Shape3D;
+  } finally {
+    safeDelete(sketch);
+    safeDelete(gearDrawing);
+  }
 
   if (boreD <= 0) {
     return body;
@@ -524,7 +632,13 @@ export function makeHexBolt(opts: HexBoltOptions = {}): Shape3D {
     .lineTo([0, overlap])
     .close();
   const shankSketch = shankPen.sketchOnPlane('XZ') as Sketch;
-  const shank = shankSketch.revolve([0, 0, 1]);
+  let shank: Shape3D;
+  try {
+    shank = shankSketch.revolve([0, 0, 1]);
+  } finally {
+    safeDelete(shankSketch);
+    safeDelete(shankPen);
+  }
 
   let bolt: Shape3D;
   try {
@@ -665,7 +779,12 @@ export function makeBearing(opts: BearingOptions = {}): Shape3D {
   }
 
   const sketch = profile.sketchOnPlane('XZ') as Sketch;
-  return sketch.revolve([0, 0, 1]);
+  try {
+    return sketch.revolve([0, 0, 1]);
+  } finally {
+    safeDelete(sketch);
+    safeDelete(profile);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -773,11 +892,14 @@ export function makeRib(opts: RibOptions): Shape3D {
   // Plane origin at y = +thickness/2, xDir = +X, normal = -Y -> yDir = normal x xDir = +Z.
   // Extruding by +thickness sweeps along -Y from y = +thickness/2 to y = -thickness/2.
   const plane = new Plane([0, thickness / 2, 0], [1, 0, 0], [0, -1, 0]);
+  const tri = draw([0, 0]).lineTo([length, 0]).lineTo([0, height]).close();
+  let sketch: Sketch | null = null;
   try {
-    const tri = draw([0, 0]).lineTo([length, 0]).lineTo([0, height]).close();
-    const sketch = tri.sketchOnPlane(plane) as Sketch;
+    sketch = tri.sketchOnPlane(plane) as Sketch;
     return sketch.extrude(thickness) as Shape3D;
   } finally {
+    safeDelete(sketch);
+    safeDelete(tri);
     safeDelete(plane);
   }
 }
@@ -1019,11 +1141,13 @@ function fallbackSegmentedSweep(
     prevU = uAxis;
 
     const segPlane = new Plane(a, uAxis, normal);
+    let sk: Sketch | CompoundSketch | Sketches | null = null;
     try {
-      const sk = profile.clone().sketchOnPlane(segPlane) as Sketch | CompoundSketch | Sketches;
+      sk = profile.clone().sketchOnPlane(segPlane) as Sketch | CompoundSketch | Sketches;
       const segSolid = sk.extrude(len) as Shape3D;
       pieces.push(segSolid);
     } finally {
+      safeDelete(sk);
       safeDelete(segPlane);
     }
 
@@ -1048,6 +1172,38 @@ function fallbackSegmentedSweep(
   }
   if (pieces.length === 1) {
     return pieces[0];
+  }
+
+  // Batch-fuse all segments in a single OCCT boolean pass with sequential fallback
+  const oc = getOC();
+  const argsList = new oc.TopTools_ListOfShape_1();
+  const toolsList = new oc.TopTools_ListOfShape_1();
+  const progress = new oc.Message_ProgressRange_1();
+  const fuser = new oc.BRepAlgoAPI_Fuse_1();
+  try {
+    argsList.Append_1(pieces[0].wrapped);
+    for (let i = 1; i < pieces.length; i++) {
+      toolsList.Append_1(pieces[i].wrapped);
+    }
+    fuser.SetArguments(argsList);
+    fuser.SetTools(toolsList);
+    fuser.SetFuzzyValue(1e-3);
+    fuser.Build(progress);
+    if (fuser.IsDone()) {
+      const fused = cast(fuser.Shape()) as Shape3D;
+      if (fused && !fused.isNull) {
+        for (const piece of pieces) safeDelete(piece);
+        return fused;
+      }
+      safeDelete(fused);
+    }
+  } catch {
+    // Fall through to sequential fuse
+  } finally {
+    safeDelete(fuser);
+    safeDelete(progress);
+    safeDelete(toolsList);
+    safeDelete(argsList);
   }
 
   let acc = pieces[0];

@@ -638,10 +638,13 @@ export async function callAiCoDesigner(
     if (!apiKey) {
       throw new Error('Gemini API key is required. Paste your key in API settings or use Agent Bridge.');
     }
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       signal,
       body: JSON.stringify({
         systemInstruction: {
@@ -688,18 +691,23 @@ export async function callAiCoDesigner(
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
+    const isReasoningModel = /^(?:openai\/)?o\d/i.test(model);
+    const requestPayload: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+    if (!isReasoningModel) {
+      requestPayload.temperature = 0.2;
+    }
+
     const response = await fetch(endpoint, {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({
-        model,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
+      body: JSON.stringify(requestPayload),
     });
 
     if (!response.ok) {
@@ -738,8 +746,12 @@ export async function callAiCoDesigner(
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const originHint =
+        typeof window !== 'undefined' && window.location?.origin
+          ? `OLLAMA_ORIGINS="${window.location.origin}"`
+          : 'OLLAMA_ORIGINS="*"';
       throw new Error(
-        `Could not reach local Ollama at ${endpoint}. Ensure Ollama is running with CORS enabled (e.g. OLLAMA_ORIGINS="*").`
+        `Could not reach local Ollama at ${endpoint}. Start Ollama with CORS enabled (${originHint} ollama serve) and allow HTTPS→localhost access in your browser if hosted on HTTPS.`
       );
     }
 

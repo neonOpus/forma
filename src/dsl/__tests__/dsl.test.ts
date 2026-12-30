@@ -74,6 +74,82 @@ describe('Forma DSL Parser & Lexer', () => {
     expect(normalizeUnit(1, 'in')).toBeCloseTo(25.4, 5);
     expect(normalizeUnit(Math.PI, 'rad')).toBeCloseTo(180, 5);
   });
+
+  it('lexes scientific notation literals with and without units cleanly', () => {
+    const src = `
+      param eps = 1e-3mm [1e-4mm..1e-1mm]
+      let big = 2.5e+2
+      let huge = 1E4
+      let tiny = .5e-2in
+    `;
+    const { program, diagnostics } = parseForma(src);
+    expect(diagnostics).toHaveLength(0);
+    expect(program.statements).toHaveLength(4);
+    const params = extractParams(program);
+    expect(params[0].value).toBeCloseTo(0.001, 6);
+    expect(params[0].min).toBeCloseTo(0.0001, 6);
+    expect(params[0].max).toBeCloseTo(0.1, 6);
+
+    const s1 = program.statements[1];
+    const s2 = program.statements[2];
+    const s3 = program.statements[3];
+    if (s1.type === 'LetDecl' && s1.value.type === 'NumberLiteral') {
+      expect(s1.value.value).toBe(250);
+    }
+    if (s2.type === 'LetDecl' && s2.value.type === 'NumberLiteral') {
+      expect(s2.value.value).toBe(10000);
+    }
+    if (s3.type === 'LetDecl' && s3.value.type === 'NumberLiteral') {
+      expect(s3.value.value).toBeCloseTo(0.005, 6);
+      expect(s3.value.unit).toBe('in');
+    }
+  });
+
+  it('parses else if (...) chains, expanded parenthesized spans, and top-level import directives', () => {
+    const src = `
+      import "./shared/bolt.forma"
+      import "./parts/bracket.forma" as brk
+      let size = (20mm + 10mm)
+      let choice = if size > 40mm {
+        box(40mm, 40mm, 10mm)
+      } else if size > 20mm {
+        box(30mm, 30mm, 10mm)
+      } else {
+        box(20mm, 20mm, 10mm)
+      }
+      part p = (box(size, size, 10mm))
+    `;
+    const { program, diagnostics } = parseForma(src);
+    expect(diagnostics).toHaveLength(0);
+    expect(program.statements).toHaveLength(3);
+
+    const sizeDecl = program.statements[0];
+    expect(sizeDecl.type).toBe('LetDecl');
+    if (sizeDecl.type === 'LetDecl') {
+      expect(src.slice(sizeDecl.value.span.start, sizeDecl.value.span.end)).toBe('(20mm + 10mm)');
+    }
+
+    const choiceDecl = program.statements[1];
+    expect(choiceDecl.type).toBe('LetDecl');
+    if (choiceDecl.type === 'LetDecl') {
+      expect(choiceDecl.value.type).toBe('IfExpr');
+      if (choiceDecl.value.type === 'IfExpr') {
+        expect(choiceDecl.value.alternate).toHaveLength(1);
+        const nested = choiceDecl.value.alternate![0];
+        expect(nested.type).toBe('ExprStmt');
+        if (nested.type === 'ExprStmt') {
+          expect(nested.expr.type).toBe('IfExpr');
+        }
+      }
+    }
+
+    const partDecl = program.statements[2];
+    if (partDecl.type === 'PartDecl') {
+      expect(src.slice(partDecl.value.span.start, partDecl.value.span.end)).toBe(
+        '(box(size, size, 10mm))'
+      );
+    }
+  });
 });
 
 describe('Forma Bidirectional Code Rewriter', () => {
@@ -96,10 +172,15 @@ describe('Forma Bidirectional Code Rewriter', () => {
     expect(updated).toBe(`part p = box(40mm, 40mm, 20mm)\n  |> fillet(edges: top, r: 4.5mm)\n`);
   });
 
-  it('appends new uniquely named primitive parts', () => {
+  it('appends new uniquely named primitive parts and avoids suppressed part name collisions', () => {
     const src = `part box_part = box(20mm, 20mm, 20mm)\n`;
     const updated = appendPrimitivePart(src, 'box_part', 'box(30mm, 30mm, 10mm)');
     expect(updated).toContain('part box_part_2 = box(30mm, 30mm, 10mm)');
+
+    const suppressed = toggleSuppressPart(updated, 'box_part_2');
+    const updated2 = appendPrimitivePart(suppressed.code, 'box_part', 'box(15mm, 15mm, 15mm)');
+    expect(updated2).toContain('part box_part_3 = box(15mm, 15mm, 15mm)');
+    expect(parseForma(updated2).diagnostics).toHaveLength(0);
   });
 
   it('appends a clean translate pipe with applyTranslateDelta and omits zero axes', () => {
@@ -258,7 +339,7 @@ describe('Forma Quick Part Ops (Duplicate, Mirror, Rotate, Suppress)', () => {
     expect(parseForma(inPlace.code).diagnostics).toHaveLength(0);
   });
 
-  it('appends, accumulates, and mod-360 cancels rotations with applyRotateDelta', () => {
+  it('appends, composes via SO(3) matrices, and mod-360 cancels rotations with applyRotateDelta', () => {
     const src = `part arm = box(50mm, 12mm, 8mm)\npart base = cylinder(d: 30mm, h: 6mm)\n`;
 
     // 1. Append clean rotate pipe (omitting zero axes)
@@ -271,16 +352,18 @@ describe('Forma Quick Part Ops (Duplicate, Mirror, Rotate, Suppress)', () => {
     );
     expect(parseForma(step1.code).diagnostics).toHaveLength(0);
 
-    // 2. Accumulate into existing trailing rotate in-place (no duplicate pipes)
-    const step2 = applyRotateDelta(step1.code, 'arm', 45, -15, 90);
+    // 2. Compose Rx(90) * Rz(90) in-place (exact SO(3) composition === Ry(-90) * Rx(90), NOT naive Rz(90)*Rx(90)!)
+    const step2 = applyRotateDelta(step1.code, 'arm', 90, 0, 0);
     expect(step2.code).toBe(
-      `part arm = box(50mm, 12mm, 8mm)\n  |> rotate(x: 45deg, y: -15deg, z: 180deg)\npart base = cylinder(d: 30mm, h: 6mm)\n`
+      `part arm = box(50mm, 12mm, 8mm)\n  |> rotate(x: 90deg, y: -90deg)\npart base = cylinder(d: 30mm, h: 6mm)\n`
     );
     expect(step2.code.match(/rotate\(/g)).toHaveLength(1);
     expect(parseForma(step2.code).diagnostics).toHaveLength(0);
 
-    // 3. Cancel all axes to 0deg mod 360 (45 - 45 = 0, -15 + 15 = 0, 180 + 180 = 360 -> 0) -> removes pipe!
-    const step3 = applyRotateDelta(step2.code, 'arm', -45, 15, 180);
+    // 3. Unwind in exact reverse order (Rx(-90) then Rz(-90)) -> R_new = I -> removes pipe cleanly!
+    const unwind1 = applyRotateDelta(step2.code, 'arm', -90, 0, 0);
+    expect(unwind1.code).toBe(step1.code);
+    const step3 = applyRotateDelta(unwind1.code, 'arm', 0, 0, -90);
     expect(step3.code).toBe(src);
     expect(parseForma(step3.code).diagnostics).toHaveLength(0);
 
@@ -374,18 +457,23 @@ describe('applyRotateDelta (3D Rotate Gizmo DSL Rewriter)', () => {
     expect(parseForma(code).diagnostics).toHaveLength(0);
   });
 
-  it('accumulates repeated single-axis and multi-axis rotations in-place without stacking pipes', () => {
+  it('composes repeated single-axis and multi-axis rotations via SO(3) matrices without stacking pipes', () => {
     const src = `part housing = box(60mm, 40mm, 20mm)\n  |> rotate(z: 45)\n`;
     const step1 = applyRotateDelta(src, 'housing', 0, 0, 30);
     expect(step1.code).toBe(`part housing = box(60mm, 40mm, 20mm)\n  |> rotate(z: 75deg)\n`);
     expect(step1.code.match(/rotate\(/g)).toHaveLength(1);
 
+    // Apply Rz(-15.5) * Rx(30) on top of Rz(75) in-place (exact matrix composition)
     const step2 = applyRotateDelta(step1.code, 'housing', 30, 0, -15.5);
-    expect(step2.code).toBe(
-      `part housing = box(60mm, 40mm, 20mm)\n  |> rotate(x: 30deg, z: 59.5deg)\n`
-    );
     expect(step2.code.match(/rotate\(/g)).toHaveLength(1);
     expect(parseForma(step2.code).diagnostics).toHaveLength(0);
+
+    // Applying exact reverse sequence (Rz(+15.5), then Rx(-30), then Rz(-75)) returns cleanly to identity
+    const inv1 = applyRotateDelta(step2.code, 'housing', 0, 0, 15.5);
+    const inv2 = applyRotateDelta(inv1.code, 'housing', -30, 0, 0);
+    expect(inv2.code).toBe(`part housing = box(60mm, 40mm, 20mm)\n  |> rotate(z: 75deg)\n`);
+    const inv3 = applyRotateDelta(inv2.code, 'housing', 0, 0, -75);
+    expect(inv3.code).toBe(`part housing = box(60mm, 40mm, 20mm)\n`);
   });
 
   it('normalizes accumulated rotation angles cleanly into (-180, 180]', () => {
@@ -412,14 +500,45 @@ describe('applyRotateDelta (3D Rotate Gizmo DSL Rewriter)', () => {
     expect(parseForma(wrappedMulti.code).diagnostics).toHaveLength(0);
   });
 
-  it('removes the trailing |> rotate(...) pipe cleanly when all axes cancel back to 0', () => {
+  it('removes the trailing |> rotate(...) pipe cleanly when rotations cancel back to identity', () => {
     const src = `part flange = box(30mm, 30mm, 6mm)\n  |> fillet(edges: vertical, r: 2mm)\n  |> rotate(x: 30deg, z: -45deg)\n`;
-    const cancelled = applyRotateDelta(src, 'flange', -30, 0, 45);
+    // R_old = Rz(-45) * Rx(30) -> undo Rz(-45) first, then undo Rx(30) -> R_new = I!
+    const step1 = applyRotateDelta(src, 'flange', 0, 0, 45);
+    expect(step1.code).toBe(
+      `part flange = box(30mm, 30mm, 6mm)\n  |> fillet(edges: vertical, r: 2mm)\n  |> rotate(x: 30deg)\n`
+    );
+    const cancelled = applyRotateDelta(step1.code, 'flange', -30, 0, 0);
     expect(cancelled.code).toBe(
       `part flange = box(30mm, 30mm, 6mm)\n  |> fillet(edges: vertical, r: 2mm)\n`
     );
     expect(cancelled.code).not.toContain('rotate(');
     expect(parseForma(cancelled.code).diagnostics).toHaveLength(0);
+  });
+
+  it('emits and preserves origin: [px, py, pz] when rotating around an off-origin pivot', () => {
+    const src = `part arm = box(20mm, 20mm, 10mm)\n  |> translate(x: 50mm, y: -10mm)\n`;
+    const r1 = applyRotateDelta(src, 'arm', 0, 0, 45, [50, -10, 5]);
+    expect(r1.code).toBe(
+      `part arm = box(20mm, 20mm, 10mm)\n  |> translate(x: 50mm, y: -10mm)\n  |> rotate(z: 45deg, origin: [50mm, -10mm, 5mm])\n`
+    );
+    expect(parseForma(r1.code).diagnostics).toHaveLength(0);
+
+    // Second rotation around the same pivot merges cleanly in-place
+    const r2 = applyRotateDelta(r1.code, 'arm', 0, 0, 45, [50, -10, 5]);
+    expect(r2.code).toBe(
+      `part arm = box(20mm, 20mm, 10mm)\n  |> translate(x: 50mm, y: -10mm)\n  |> rotate(z: 90deg, origin: [50mm, -10mm, 5mm])\n`
+    );
+    expect(r2.code.match(/rotate\(/g)).toHaveLength(1);
+
+    // Rotation around a different pivot appends a separate rotate stage instead of corrupting pivot
+    const r3 = applyRotateDelta(r2.code, 'arm', 90, 0, 0, [0, 20, 5]);
+    expect(r3.code.match(/rotate\(/g)).toHaveLength(2);
+    expect(r3.code).toContain('rotate(x: 90deg, origin: [0mm, 20mm, 5mm])');
+    expect(parseForma(r3.code).diagnostics).toHaveLength(0);
+
+    // Near-origin pivot (|pivot| <= 0.05mm) omits origin: cleanly
+    const originRot = applyRotateDelta(`part box1 = box(10mm, 10mm, 10mm)\n`, 'box1', 0, 0, 30, [0.01, -0.02, 0]);
+    expect(originRot.code).toBe(`part box1 = box(10mm, 10mm, 10mm)\n  |> rotate(z: 30deg)\n`);
   });
 
   it('treats near-zero rotation deltas (< 1e-4) as clean no-ops', () => {

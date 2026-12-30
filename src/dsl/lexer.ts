@@ -148,12 +148,23 @@ export function tokenize(source: string): { tokens: Token[]; errors: { message: 
     const startLine = line;
     const startCol = col;
 
-    // Numbers with optional unit suffix (e.g., 12.5mm, 45deg)
+    // Numbers with optional scientific notation and unit suffix (e.g., 12.5mm, 45deg, 1e-3, 2.5e+2)
     if (isDigit(ch) || (ch === '.' && isDigit(peek(1)))) {
       let numStr = '';
       while (isDigit(peek())) numStr += advance();
       if (peek() === '.' && isDigit(peek(1))) {
         numStr += advance();
+        while (isDigit(peek())) numStr += advance();
+      }
+      if (
+        (peek() === 'e' || peek() === 'E') &&
+        (isDigit(peek(1)) ||
+          ((peek(1) === '+' || peek(1) === '-') && isDigit(peek(2))))
+      ) {
+        numStr += advance();
+        if (peek() === '+' || peek() === '-') {
+          numStr += advance();
+        }
         while (isDigit(peek())) numStr += advance();
       }
 

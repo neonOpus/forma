@@ -253,14 +253,27 @@ export function summarizeGearTrain(tracks: MotionTrack[]): GearTrainSummary | nu
   const output = gearTracks[gearTracks.length - 1];
   const driverTeeth = driver.teeth as number;
   const outputTeeth = output.teeth as number;
+  const driverRpm = cleanZero(driver.speed * driver.ratio);
+  const outputRpm = cleanZero(output.speed * output.ratio);
+
+  // True angular velocity reduction ratio |omega_driver / omega_output| handles both
+  // simple meshing chains and compound multi-stage coaxial gear trains accurately.
+  let reductionRatio: number;
+  if (Math.abs(driverRpm) > 1e-12 && Math.abs(outputRpm) > 1e-12) {
+    reductionRatio = Math.abs(driverRpm / outputRpm);
+  } else if (Math.abs(driver.ratio) > 1e-12 && Math.abs(output.ratio) > 1e-12) {
+    reductionRatio = Math.abs(driver.ratio / output.ratio);
+  } else {
+    reductionRatio = outputTeeth / driverTeeth;
+  }
 
   return {
     teethChain: gearTracks.map((g) => g.teeth as number),
     driverTeeth,
     outputTeeth,
-    reductionRatio: outputTeeth / driverTeeth,
-    driverRpm: cleanZero(driver.speed * driver.ratio),
-    outputRpm: cleanZero(output.speed * output.ratio),
+    reductionRatio,
+    driverRpm,
+    outputRpm,
   };
 }
 

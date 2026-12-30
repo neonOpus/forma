@@ -4,7 +4,14 @@ import opencascadeWasm from 'replicad-opencascadejs/src/replicad_single.wasm?url
 import { setOC } from 'replicad';
 import type { OpenCascadeInstance } from 'replicad-opencascadejs';
 import { evaluateProgram, exportPartsToBytes } from './evaluator';
-import type { BuildResult, ExportResult, WorkerRequest, WorkerResponse } from './types';
+import type {
+  BuildResult,
+  ExportResult,
+  WorkerBuildPart,
+  WorkerBuildResult,
+  WorkerRequest,
+  WorkerResponse,
+} from './types';
 
 type OCInitFn = (options?: {
   locateFile?: (path: string) => string;
@@ -13,6 +20,8 @@ type OCInitFn = (options?: {
 const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
 
 let initPromise: Promise<{ kernelName: string; initMs: number }> | null = null;
+/** Tracks last sent contentHash per part ID for delta build transfers */
+let lastSentPartHashes = new Map<string, string>();
 
 function post(msg: WorkerResponse, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -56,6 +65,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await ensureInitialized();
       const evaluated = evaluateProgram(req.source, {
         importedAssets: req.importedAssets,
+        lod: req.lod,
       });
 
       // Free raw B-Rep shapes now that tessellation is complete
@@ -67,8 +77,65 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         }
       }
 
-      const result: BuildResult = {
+      const deltaParts: WorkerBuildPart[] = [];
+      const transfer: Transferable[] = [];
+      const nextSentHashes = new Map<string, string>();
+
+      for (const part of evaluated.parts) {
+        const hash = part.contentHash;
+        if (hash && lastSentPartHashes.get(part.id) === hash) {
+          deltaParts.push({
+            id: part.id,
+            name: part.name,
+            contentHash: hash,
+            unchanged: true,
+            span: part.span,
+          });
+          nextSentHashes.set(part.id, hash);
+        } else {
+          deltaParts.push(part);
+          if (hash) {
+            nextSentHashes.set(part.id, hash);
+          }
+          transfer.push(
+            part.positions.buffer,
+            part.normals.buffer,
+            part.indices.buffer,
+            part.triangleFaceIds.buffer
+          );
+        }
+      }
+
+      lastSentPartHashes = nextSentHashes;
+
+      const result: WorkerBuildResult = {
         requestId: req.requestId,
+        parts: deltaParts,
+        diagnostics: evaluated.diagnostics,
+        stats: evaluated.stats,
+      };
+
+      post({ type: 'buildResult', result }, transfer);
+      return;
+    }
+
+    if (req.type === 'verifyBuild') {
+      await ensureInitialized();
+      const evaluated = evaluateProgram(req.source, {
+        importedAssets: req.importedAssets,
+        lod: req.lod,
+      });
+
+      for (const rp of evaluated.rawParts) {
+        try {
+          rp.shape.delete();
+        } catch {
+          // ignore
+        }
+      }
+
+      const result: BuildResult = {
+        requestId: req.verifyRequestId,
         parts: evaluated.parts,
         diagnostics: evaluated.diagnostics,
         stats: evaluated.stats,
@@ -84,7 +151,10 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         );
       }
 
-      post({ type: 'buildResult', result }, transfer);
+      post(
+        { type: 'verifyBuildResult', verifyRequestId: req.verifyRequestId, result },
+        transfer
+      );
       return;
     }
 
@@ -92,6 +162,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await ensureInitialized();
       const evaluated = evaluateProgram(req.source, {
         importedAssets: req.importedAssets,
+        skipTessellation: true,
       });
       try {
         const exported = await exportPartsToBytes(
@@ -130,6 +201,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const requestId = 'requestId' in req ? req.requestId : undefined;
-    post({ type: 'error', message, requestId });
+    const verifyRequestId = 'verifyRequestId' in req ? req.verifyRequestId : undefined;
+    post({ type: 'error', message, requestId, verifyRequestId });
   }
 };

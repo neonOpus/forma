@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  Boxes,
   Download,
   FilePlus2,
   FileSpreadsheet,
@@ -22,27 +23,39 @@ import {
 } from 'lucide-react';
 import { AiCoDesigner, type VerifyCodeResult } from './ai/AiCoDesigner';
 import {
+  getAnalysisClient,
+  isAnalysisCancelledError,
+} from './analysis/analysisClient';
+import {
   analyzeDfm,
   computeExplodedOffsets,
   type MaterialId,
 } from './analysis/dfm';
-import { analyzeAssemblyClearance } from './analysis/interference';
-import { evaluateHardwareAssertions } from './analysis/assertions';
-import { runMeshConvergenceStudy, solveVoxelFem } from './analysis/femSolver';
+import type { AssemblyClearanceReport } from './analysis/interference';
+import {
+  evaluateHardwareAssertions,
+  parseHardwareAssertions,
+} from './analysis/assertions';
+import type { FemSolveReport } from './analysis/femSolver';
 import type {
+  BRepMeshAudit,
   FeaVisualSpec,
   FemConvergenceResult,
   FemFaceId,
   FemLoadItem,
   FemMeshDensity,
 } from './analysis/femTypes';
-import { auditBRepMeshQuality } from './analysis/meshQuality';
 import {
   analyzeStructuralStress,
   type StressAnalysisOptions,
 } from './analysis/stress';
-import { analyzeWallThickness } from './analysis/wallThickness';
+import type { WallThicknessReport } from './analysis/wallThickness';
 import type { Diagnostic, Span } from './dsl/ast';
+import {
+  addDeclarativeMate,
+  extractAssemblyModel,
+  type ExplodeMode,
+} from './dsl/assembly';
 import { buildRolledBackSource, type RollbackTarget } from './dsl/featureTree';
 import { parseForma } from './dsl/parser';
 import {
@@ -91,7 +104,6 @@ import {
   openLocalProjectFolder,
   type LocalProjectHandle,
 } from './project/localFolderSync';
-import { solveAssemblyMate } from './project/mates';
 import { resolveProjectImports } from './project/multiFile';
 import { buildShareUrl, parseShareHash } from './project/shareLink';
 import {
@@ -110,10 +122,19 @@ import {
   type PhysicsConfig,
   type PhysicsWorld,
 } from './sim/physics';
+import {
+  AssemblyPanel,
+  type AssemblyHighlightSpec,
+} from './ui/AssemblyPanel';
 import { AssertionsPanel } from './ui/AssertionsPanel';
 import { CommandPalette, type CommandItem } from './ui/CommandPalette';
 import { ConfigurationsPanel } from './ui/ConfigurationsPanel';
-import { DirectActionBar } from './ui/DirectActionBar';
+import {
+  DirectActionBar,
+  type ExternalHolePointEvent,
+  type ExternalRefEdgePickEvent,
+  type ForcedDirectActionName,
+} from './ui/DirectActionBar';
 import { DfmPanel } from './ui/DfmPanel';
 import { DrawingPreviewModal } from './ui/DrawingPreviewModal';
 import { FeatureTree } from './ui/FeatureTree';
@@ -133,11 +154,15 @@ import {
   ViewportContextMenu,
   type ContextMenuState,
 } from './ui/ViewportContextMenu';
+import type {
+  HolePreviewState,
+  HoleSnapKind,
+} from './viewport/holePlacement';
 import type { Vec3Tuple } from './viewport/MeasureTool';
 import { Viewport3D, type GizmoCommitPayload } from './viewport/Viewport3D';
 
-type SidebarTab = 'params' | 'tree' | 'dfm' | 'ai' | 'inspect';
-type ForcedDirectAction = 'fillet' | 'chamfer' | 'hole' | 'shell' | 'extrude' | null;
+type SidebarTab = 'params' | 'tree' | 'assembly' | 'dfm' | 'ai' | 'inspect';
+type ForcedDirectAction = { action: ForcedDirectActionName; seq: number } | null;
 
 const STORAGE_CODE_KEY = 'forma.studio.code.v1';
 const STORAGE_PRESET_KEY = 'forma.studio.preset.v1';
@@ -149,66 +174,6 @@ const IDLE_SKETCH_SESSION: SketchSession = {
   shapes: [],
   gridSnapMm: 2,
 };
-
-function applyExplodedOffsets(
-  parts: TessellatedPart[],
-  factor: number
-): TessellatedPart[] {
-  if (factor <= 0.001 || parts.length <= 1) return parts;
-  const offsets = computeExplodedOffsets(parts, factor);
-
-  return parts.map((part) => {
-    const off = offsets[part.id];
-    if (!off || (off[0] === 0 && off[1] === 0 && off[2] === 0)) return part;
-    const [dx, dy, dz] = off;
-
-    const positions = new Float32Array(part.positions.length);
-    for (let i = 0; i < part.positions.length; i += 3) {
-      positions[i] = part.positions[i] + dx;
-      positions[i + 1] = part.positions[i + 1] + dy;
-      positions[i + 2] = part.positions[i + 2] + dz;
-    }
-
-    const faces = part.faces.map((f) => ({
-      ...f,
-      centroid: [
-        f.centroid[0] + dx,
-        f.centroid[1] + dy,
-        f.centroid[2] + dz,
-      ] as [number, number, number],
-    }));
-
-    const edges = part.edges.map((e) => {
-      const pts = new Array<number>(e.points.length);
-      for (let i = 0; i < e.points.length; i += 3) {
-        pts[i] = e.points[i] + dx;
-        pts[i + 1] = e.points[i + 1] + dy;
-        pts[i + 2] = e.points[i + 2] + dz;
-      }
-      return {
-        ...e,
-        points: pts,
-        midpoint: [
-          e.midpoint[0] + dx,
-          e.midpoint[1] + dy,
-          e.midpoint[2] + dz,
-        ] as [number, number, number],
-      };
-    });
-
-    return {
-      ...part,
-      positions,
-      faces,
-      edges,
-      bbox: {
-        min: [part.bbox.min[0] + dx, part.bbox.min[1] + dy, part.bbox.min[2] + dz],
-        max: [part.bbox.max[0] + dx, part.bbox.max[1] + dy, part.bbox.max[2] + dz],
-        size: part.bbox.size,
-      },
-    };
-  });
-}
 
 function triggerBinaryDownload(bytes: Uint8Array, filename: string, mimeType: string): void {
   const copy = new Uint8Array(bytes.byteLength);
@@ -304,6 +269,12 @@ export const App: React.FC = () => {
   const [selection, setSelection] = useState<SelectionTarget | null>(null);
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>('none');
   const [forcedAction, setForcedAction] = useState<ForcedDirectAction>(null);
+  const [activeDirectTool, setActiveDirectTool] = useState<string | null>(null);
+  const [cancelDirectToolSeq, setCancelDirectToolSeq] = useState<number>(0);
+  const [holePreview, setHolePreview] = useState<HolePreviewState | null>(null);
+  const [holePickingRefEdge, setHolePickingRefEdge] = useState<boolean>(false);
+  const [externalHolePoint, setExternalHolePoint] = useState<ExternalHolePointEvent | null>(null);
+  const [externalRefEdgePick, setExternalRefEdgePick] = useState<ExternalRefEdgePickEvent | null>(null);
   const [highlightSpan, setHighlightSpan] = useState<Span | null>(null);
 
   const [sketchSession, setSketchSession] = useState<SketchSession>(IDLE_SKETCH_SESSION);
@@ -319,6 +290,9 @@ export const App: React.FC = () => {
   const [simSubTab, setSimSubTab] = useState<'dfm' | 'motion' | 'physics'>('dfm');
   const [materialId, setMaterialId] = useState<MaterialId>('pla');
   const [explodeFactor, setExplodeFactor] = useState<number>(0);
+  const [explodeMode, setExplodeMode] = useState<ExplodeMode>('radial');
+  const [clearanceThresholdMm, setClearanceThresholdMm] = useState<number>(0.3);
+  const [assemblyHighlight, setAssemblyHighlight] = useState<AssemblyHighlightSpec | null>(null);
 
   // 60fps Mechanism & Gear Motion Simulator state
   const [motionTracks, setMotionTracks] = useState<MotionTrack[]>([]);
@@ -352,6 +326,13 @@ export const App: React.FC = () => {
   const [conformingMesh, setConformingMesh] = useState<boolean>(true);
   const [showFeaMesh, setShowFeaMesh] = useState<boolean>(false);
   const [convergenceResult, setConvergenceResult] = useState<FemConvergenceResult | null>(null);
+  const [convergenceRunning, setConvergenceRunning] = useState<boolean>(false);
+
+  // Off-main-thread AnalysisWorker async reports (0ms UI freeze)
+  const [clearanceReport, setClearanceReport] = useState<AssemblyClearanceReport | null>(null);
+  const [femReport, setFemReport] = useState<FemSolveReport | null>(null);
+  const [wallThicknessReport, setWallThicknessReport] = useState<WallThicknessReport | null>(null);
+  const [brepMeshAudit, setBrepMeshAudit] = useState<BRepMeshAudit | null>(null);
 
   // Step 3: Dismissible 30-second first-run quickstart card
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
@@ -387,6 +368,9 @@ export const App: React.FC = () => {
   const [isResizing, setIsResizing] = useState<boolean>(false);
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'warn' | 'error' } | null>(null);
   const directActionPendingRef = useRef<boolean>(false);
+  const dragDepthRef = useRef<number>(0);
+  const editorCheckpointBaseRef = useRef<string | null>(null);
+  const editorCheckpointTimerRef = useRef<number | null>(null);
 
   const kernelRef = useRef<KernelClient | null>(null);
   const buildTimerRef = useRef<number | null>(null);
@@ -401,13 +385,82 @@ export const App: React.FC = () => {
     }, kind === 'info' ? 3000 : 4800);
   }, []);
 
+  const triggerForcedAction = useCallback((action: ForcedDirectActionName) => {
+    setForcedAction((prev) => ({ action, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const handleHoleMovePoint = useCallback(
+    (
+      nextPoint: [number, number, number],
+      snap: { kind: HoleSnapKind; label?: string; anchor?: [number, number, number]; radiusMm?: number }
+    ) => {
+      setExternalHolePoint((prev) => ({
+        point: nextPoint,
+        snapKind: snap.kind,
+        snapLabel: snap.label,
+        snapAnchor: snap.anchor,
+        snapRadiusMm: snap.radiusMm,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    []
+  );
+
+  const handleHolePickRefEdge = useCallback((edgeIndex: number) => {
+    setExternalRefEdgePick((prev) => ({
+      edgeIndex,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
   // Parse params synchronously for snappy slider panel
   const params = useMemo(() => {
     const { program } = parseForma(code);
     return extractParams(program);
   }, [code]);
 
+  // Declarative grounded parts (`// @ground <part>`) for transform gizmo guard
+  const groundedParts = useMemo(() => extractAssemblyModel(code).groundedParts, [code]);
+
   const allPartNames = useMemo(() => parts.map((p) => p.name), [parts]);
+
+  // Lightweight deterministic geometry fingerprint for AnalysisWorker `partsByKey` cache
+  const partsKey = useMemo(
+    () =>
+      parts.length === 0
+        ? 'empty'
+        : parts.map((p) => `${p.id}:${p.contentHash ?? p.positions.length}`).join('|'),
+    [parts]
+  );
+
+  // Sync tessellated parts once per CAD build into the off-main-thread AnalysisWorker
+  useEffect(() => {
+    const client = getAnalysisClient();
+    if (parts.length === 0) {
+      client.clearParts();
+      setClearanceReport(null);
+      setFemReport(null);
+      setWallThicknessReport(null);
+      setBrepMeshAudit(null);
+      setAssemblyHighlight(null);
+      return;
+    }
+    client.syncParts(partsKey, parts);
+    // Invalidate previous geometry's cached worker results immediately so stale results never leak
+    setClearanceReport(null);
+    setFemReport(null);
+    setWallThicknessReport(null);
+    setBrepMeshAudit(null);
+  }, [partsKey, parts]);
+
+  // Cleanup editor undo debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (editorCheckpointTimerRef.current !== null) {
+        window.clearTimeout(editorCheckpointTimerRef.current);
+      }
+    };
+  }, []);
 
   // Persist code locally & auto-exit feature rollback preview if user edits source
   const prevCodeForRollbackRef = useRef<string>(code);
@@ -544,16 +597,62 @@ export const App: React.FC = () => {
     };
   }, [code, kernelReady, assetVersion, localProject, activeProjectFile, rollbackTarget, showToast]);
 
-  // Engineering DFM report + Assembly Clearance report computed reactively
+  // Engineering DFM report (fast mass & overhang metrics)
   const dfmReport = useMemo(() => {
     if (parts.length === 0) return null;
     return analyzeDfm(parts, materialId);
   }, [parts, materialId]);
 
-  const clearanceReport = useMemo(() => {
-    if (parts.length <= 1) return null;
-    return analyzeAssemblyClearance(parts);
-  }, [parts]);
+  // Detect assertion categories once per code edit so lazy off-main-thread solvers stay consistent across tabs
+  const parsedAssertions = useMemo(() => parseHardwareAssertions(code), [code]);
+  const hasClearanceAssertions = useMemo(
+    () =>
+      parsedAssertions.some(
+        (a) =>
+          a.metric === 'collisions' ||
+          a.metric === 'min_clearance' ||
+          a.metric === 'clearance'
+      ),
+    [parsedAssertions]
+  );
+  const hasStructuralAssertions = useMemo(
+    () =>
+      parsedAssertions.some(
+        (a) =>
+          a.metric === 'safety_factor' ||
+          a.metric === 'peak_stress' ||
+          a.metric === 'max_deflection'
+      ),
+    [parsedAssertions]
+  );
+
+  // Lazy off-main-thread Assembly Interference & Clearance (eliminates 106–237ms UI freeze!)
+  const needClearance =
+    parts.length >= 2 &&
+    (sidebarTab === 'assembly' ||
+      (sidebarTab === 'dfm' && simSubTab === 'dfm') ||
+      hasClearanceAssertions);
+
+  useEffect(() => {
+    if (!needClearance) {
+      if (parts.length < 2) setClearanceReport(null);
+      return;
+    }
+    let cancelled = false;
+    getAnalysisClient()
+      .analyzeClearance(parts, { tightClearanceMm: clearanceThresholdMm }, partsKey)
+      .then((report) => {
+        if (!cancelled) setClearanceReport(report);
+      })
+      .catch((err) => {
+        if (!cancelled && !isAnalysisCancelledError(err)) {
+          setClearanceReport(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needClearance, parts, partsKey, clearanceThresholdMm]);
 
   const dfmWarnings = useMemo(() => {
     const list: string[] = [];
@@ -580,11 +679,18 @@ export const App: React.FC = () => {
     return list;
   }, [dfmReport, clearanceReport]);
 
-  // Apply exploded view offsets cleanly for viewport rendering
-  const viewportParts = useMemo(
-    () => applyExplodedOffsets(parts, explodeFactor),
-    [parts, explodeFactor]
-  );
+  // Zero-copy GPU explode offsets map passed directly to Viewport3D
+  const explodeOffsets = useMemo<ReadonlyMap<string, [number, number, number]> | null>(() => {
+    if (explodeFactor <= 0.001 || motionPlaying || physicsPlaying || parts.length <= 1) {
+      return null;
+    }
+    const record = computeExplodedOffsets(parts, explodeFactor, explodeMode);
+    const map = new Map<string, [number, number, number]>();
+    for (const [id, vec] of Object.entries(record)) {
+      map.set(id, vec);
+    }
+    return map;
+  }, [parts, explodeFactor, explodeMode, motionPlaying, physicsPlaying]);
 
   // Auto-detect mechanisms (gear trains, fastener strokes, turntable) when parts rebuild unless user customized tracks
   useEffect(() => {
@@ -628,15 +734,34 @@ export const App: React.FC = () => {
     );
   }, [materialId]);
 
-  // Load URL-shared model (`#code=...`) on initial mount or hash change
+  // Load URL-shared model (`#code=...`) safely without destroying existing unsaved drafts
   useEffect(() => {
     const loadFromHash = async () => {
       if (typeof window === 'undefined' || !window.location.hash) return;
       const decoded = await parseShareHash(window.location.hash);
       if (decoded && decoded.trim().length > 0) {
-        setCode(decoded);
-        setActivePresetId('shared-model');
-        showToast('Loaded shared Forma CAD model from URL');
+        const previousCode = codeRef.current;
+        const hasDistinctExisting =
+          previousCode.trim().length > 0 && previousCode !== decoded;
+        const isPresetDefault = CAD_PRESETS.some((p) => p.code === previousCode);
+        if (hasDistinctExisting && !isPresetDefault) {
+          try {
+            localStorage.setItem('forma_backup_before_share', previousCode);
+          } catch {
+            // ignore storage errors
+          }
+          setUndoStack((hist) => [...hist.slice(-39), previousCode]);
+          setRedoStack([]);
+          codeRef.current = decoded;
+          setCode(decoded);
+          setActivePresetId('shared-model');
+          showToast('Loaded shared model (Ctrl/Cmd+Z to restore your previous draft)');
+        } else {
+          codeRef.current = decoded;
+          setCode(decoded);
+          setActivePresetId('shared-model');
+          showToast('Loaded shared Forma CAD model from URL');
+        }
       }
     };
     void loadFromHash();
@@ -647,15 +772,18 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', onHash);
   }, [showToast]);
 
-  // Compute static Tip-Over Stability Report & Structural FEA Stress Report
+  // Compute static Tip-Over Stability Report & fast 1D Beam Structural Stress Report
   const stabilityReport = useMemo(
     () => (parts.length > 0 ? computeStabilityReport(parts, materialId) : null),
     [parts, materialId]
   );
 
   const stressReport = useMemo(
-    () => (parts.length > 0 ? analyzeStructuralStress(parts, stressOptions) : null),
-    [parts, stressOptions]
+    () =>
+      parts.length > 0 && solverMode === 'beam'
+        ? analyzeStructuralStress(parts, stressOptions)
+        : null,
+    [parts, solverMode, stressOptions]
   );
 
   const physicsTabOpen = sidebarTab === 'dfm' && simSubTab === 'physics';
@@ -681,17 +809,54 @@ export const App: React.FC = () => {
     setConvergenceResult(null);
   }, [parts, fixedFaces, femLoads, materialId, conformingMesh]);
 
-  const femReport = useMemo(() => {
-    if (parts.length === 0) return null;
-    if (solverMode !== 'voxel-fem') return null;
-    if (!showStressHeatmap && !showFeaMesh && !physicsTabOpen) return null;
-    return solveVoxelFem(parts, femSolveOptions);
-  }, [parts, solverMode, showStressHeatmap, showFeaMesh, physicsTabOpen, femSolveOptions]);
+  // Lazy off-main-thread 3D Voxel-FEM solver (0ms UI freeze; also runs whenever structural @asserts exist!)
+  const needFem =
+    parts.length > 0 &&
+    solverMode === 'voxel-fem' &&
+    (showStressHeatmap || showFeaMesh || physicsTabOpen || hasStructuralAssertions);
 
-  const brepMeshAudit = useMemo(() => {
-    if (parts.length === 0 || !physicsTabOpen) return null;
-    return auditBRepMeshQuality(parts);
-  }, [parts, physicsTabOpen]);
+  useEffect(() => {
+    if (!needFem) {
+      if (parts.length === 0) setFemReport(null);
+      return;
+    }
+    let cancelled = false;
+    getAnalysisClient()
+      .solveFem(parts, femSolveOptions, partsKey)
+      .then((report) => {
+        if (!cancelled) setFemReport(report);
+      })
+      .catch((err) => {
+        if (!cancelled && !isAnalysisCancelledError(err)) {
+          setFemReport(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needFem, parts, partsKey, femSolveOptions]);
+
+  // Lazy off-main-thread B-Rep mesh quality audit
+  useEffect(() => {
+    if (parts.length === 0 || !physicsTabOpen) {
+      if (parts.length === 0) setBrepMeshAudit(null);
+      return;
+    }
+    let cancelled = false;
+    getAnalysisClient()
+      .auditMeshQuality(parts, partsKey)
+      .then((audit) => {
+        if (!cancelled) setBrepMeshAudit(audit);
+      })
+      .catch((err) => {
+        if (!cancelled && !isAnalysisCancelledError(err)) {
+          setBrepMeshAudit(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [parts, partsKey, physicsTabOpen]);
 
   const feaVisualSpec = useMemo<FeaVisualSpec | null>(() => {
     if (parts.length === 0) return null;
@@ -704,25 +869,54 @@ export const App: React.FC = () => {
     };
   }, [parts.length, physicsTabOpen, showStressHeatmap, showFeaMesh, solverMode, fixedFaces, femLoads]);
 
-  const handleRunConvergence = useCallback(() => {
+  const handleRunConvergence = useCallback(async () => {
     if (parts.length === 0) return;
     setSolverMode('voxel-fem');
     setShowWallThickness(false);
     setShowStressHeatmap(true);
-    const res = runMeshConvergenceStudy(parts, femSolveOptions);
-    setConvergenceResult(res);
-    showToast(
-      res.converged
-        ? `Mesh converged (Δδ ${res.deflectionDeltaPct.toFixed(1)}%, Δσ ${res.stressDeltaPct.toFixed(1)}%)`
-        : `Mesh convergence delta: Δδ ${res.deflectionDeltaPct.toFixed(1)}% — consider Fine/Ultra mesh`
-    );
-  }, [parts, femSolveOptions, showToast]);
+    setConvergenceRunning(true);
+    try {
+      const res = await getAnalysisClient().runFemConvergence(parts, femSolveOptions, partsKey);
+      setConvergenceResult(res);
+      showToast(
+        res.converged
+          ? `Mesh converged (Δδ ${res.deflectionDeltaPct.toFixed(1)}%, Δσ ${res.stressDeltaPct.toFixed(1)}%)`
+          : `Mesh convergence delta: Δδ ${res.deflectionDeltaPct.toFixed(1)}% — consider Fine/Ultra mesh`
+      );
+    } catch (err) {
+      if (!isAnalysisCancelledError(err)) {
+        showToast(
+          `Convergence study failed: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
+    } finally {
+      setConvergenceRunning(false);
+    }
+  }, [parts, partsKey, femSolveOptions, showToast]);
 
-  const wallThicknessReport = useMemo(() => {
-    if (parts.length === 0) return null;
-    if (!showWallThickness && !physicsTabOpen) return null;
-    return analyzeWallThickness(parts, minSafeWallMm);
-  }, [parts, showWallThickness, physicsTabOpen, minSafeWallMm]);
+  // Lazy off-main-thread Wall-Thickness ray-cast analyzer
+  const needWallThickness = parts.length > 0 && (showWallThickness || physicsTabOpen);
+  useEffect(() => {
+    if (!needWallThickness) {
+      if (parts.length === 0) setWallThicknessReport(null);
+      return;
+    }
+    let cancelled = false;
+    getAnalysisClient()
+      .analyzeWallThickness(parts, { minSafeWallMm }, partsKey)
+      .then((report) => {
+        if (!cancelled) setWallThicknessReport(report);
+      })
+      .catch((err) => {
+        if (!cancelled && !isAnalysisCancelledError(err)) {
+          setWallThicknessReport(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needWallThickness, parts, partsKey, minSafeWallMm]);
 
   // Smooth 60fps bending animation loop when Animate Bend is enabled in 3D Voxel-FEM mode
   useEffect(() => {
@@ -742,7 +936,8 @@ export const App: React.FC = () => {
   }, [animateDeformation, showStressHeatmap, solverMode]);
 
   const activeStressReport = useMemo(() => {
-    if (solverMode === 'voxel-fem' && femReport) {
+    if (solverMode === 'voxel-fem') {
+      if (!femReport) return null;
       return {
         materialId: femReport.materialId,
         yieldStrengthMPa: femReport.yieldStrengthMPa,
@@ -758,7 +953,7 @@ export const App: React.FC = () => {
         partSummaries: femReport.partSummaries.map((ps) => ({
           partName: ps.partName,
           peakStressMPa: ps.peakStressMPa,
-          meanStressMPa: ps.peakStressMPa * 0.45,
+          meanStressMPa: ps.meanStressMPa,
           minSafetyFactor: ps.minSafetyFactor,
           maxDeflectionMm: ps.maxDeflectionMm,
           verdict: ps.verdict,
@@ -790,6 +985,28 @@ export const App: React.FC = () => {
     setPhysicsPlaying(false);
     setPhysicsTransforms(null);
   }, [parts]);
+
+  // Sync interactive physics config (especially floor tilt sliders!) live into active PhysicsWorld & wake RAF loop
+  useEffect(() => {
+    const world = physicsWorldRef.current;
+    if (!world) return;
+    const tiltChanged =
+      Math.abs(world.config.floorTiltDegX - physicsConfig.floorTiltDegX) > 1e-4 ||
+      Math.abs(world.config.floorTiltDegY - physicsConfig.floorTiltDegY) > 1e-4;
+    const configChanged =
+      tiltChanged ||
+      Math.abs(world.config.friction - physicsConfig.friction) > 1e-4 ||
+      Math.abs(world.config.restitution - physicsConfig.restitution) > 1e-4 ||
+      Math.abs(world.config.gravityMmS2 - physicsConfig.gravityMmS2) > 1e-4;
+    world.config = { ...physicsConfig };
+    if (configChanged) {
+      for (const body of world.bodies) {
+        body.sleeping = false;
+        body.sleepTimer = 0;
+      }
+      setPhysicsPlaying(true);
+    }
+  }, [physicsConfig]);
 
   // 60fps Rigid-Body Drop & Tilt Physics Loop
   useEffect(() => {
@@ -922,49 +1139,103 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Push undo snapshot before discrete mutations (pure, React 18 StrictMode-safe)
-  const commitCodeWithUndo = useCallback((nextCode: string, span?: Span | null) => {
-    const prev = codeRef.current;
-    if (prev === nextCode) return;
-    codeRef.current = nextCode;
-    setCode(nextCode);
-    setUndoStack((hist) => [...hist.slice(-39), prev]);
-    setRedoStack([]);
-    if (span) {
-      setHighlightSpan(span);
-      window.setTimeout(() => setHighlightSpan(null), 1800);
+  // Flush any pending debounced CodeMirror typing checkpoint synchronously into undoStack
+  const flushEditorUndoCheckpoint = useCallback(() => {
+    if (editorCheckpointTimerRef.current !== null) {
+      window.clearTimeout(editorCheckpointTimerRef.current);
+      editorCheckpointTimerRef.current = null;
+    }
+    const base = editorCheckpointBaseRef.current;
+    editorCheckpointBaseRef.current = null;
+    if (base !== null && base !== codeRef.current) {
+      const nextUndo = [...undoStackRef.current.slice(-39), base];
+      undoStackRef.current = nextUndo;
+      setUndoStack(nextUndo);
     }
   }, []);
 
+  // Unified Undo/Redo handler for manual CodeMirror edits (debounced 600ms checkpoints)
+  const handleEditorCodeChange = useCallback((nextCode: string) => {
+    if (nextCode === codeRef.current) return;
+    if (editorCheckpointBaseRef.current === null) {
+      editorCheckpointBaseRef.current = codeRef.current;
+    }
+    codeRef.current = nextCode;
+    setCode(nextCode);
+    if (redoStackRef.current.length > 0) {
+      redoStackRef.current = [];
+      setRedoStack([]);
+    }
+    if (editorCheckpointTimerRef.current !== null) {
+      window.clearTimeout(editorCheckpointTimerRef.current);
+    }
+    editorCheckpointTimerRef.current = window.setTimeout(() => {
+      editorCheckpointTimerRef.current = null;
+      const base = editorCheckpointBaseRef.current;
+      editorCheckpointBaseRef.current = null;
+      if (base !== null && base !== codeRef.current) {
+        setUndoStack((hist) => [...hist.slice(-39), base]);
+      }
+    }, 600);
+  }, []);
+
+  // Push undo snapshot before discrete mutations (pure, React 18 StrictMode-safe)
+  const commitCodeWithUndo = useCallback(
+    (nextCode: string, span?: Span | null) => {
+      flushEditorUndoCheckpoint();
+      const prev = codeRef.current;
+      if (prev === nextCode) return;
+      codeRef.current = nextCode;
+      setCode(nextCode);
+      setUndoStack((hist) => [...hist.slice(-39), prev]);
+      setRedoStack([]);
+      if (span) {
+        setHighlightSpan(span);
+        window.setTimeout(() => setHighlightSpan(null), 1800);
+      }
+    },
+    [flushEditorUndoCheckpoint]
+  );
+
   const handleUndo = useCallback(() => {
+    flushEditorUndoCheckpoint();
     const hist = undoStackRef.current;
     if (hist.length === 0) return;
     const previous = hist[hist.length - 1];
     const curr = codeRef.current;
     codeRef.current = previous;
-    setUndoStack(hist.slice(0, -1));
+    const nextUndo = hist.slice(0, -1);
+    undoStackRef.current = nextUndo;
+    setUndoStack(nextUndo);
     setRedoStack((r) => [...r.slice(-39), curr]);
     setCode(previous);
     showToast('Undo');
-  }, [showToast]);
+  }, [flushEditorUndoCheckpoint, showToast]);
 
   const handleRedo = useCallback(() => {
+    flushEditorUndoCheckpoint();
     const hist = redoStackRef.current;
     if (hist.length === 0) return;
     const next = hist[hist.length - 1];
     const curr = codeRef.current;
     codeRef.current = next;
-    setRedoStack(hist.slice(0, -1));
+    const nextRedo = hist.slice(0, -1);
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
     setUndoStack((u) => [...u.slice(-39), curr]);
     setCode(next);
     showToast('Redo');
-  }, [showToast]);
+  }, [flushEditorUndoCheckpoint, showToast]);
 
-  // Slider drag -> surgical param rewrite
-  const handleChangeParam = useCallback((name: string, valueMm: number) => {
-    fastDebounceRef.current = true;
-    setCode((prev) => rewriteParamValue(prev, name, valueMm));
-  }, []);
+  // Slider drag -> surgical param rewrite (keeps codeRef & unified undo checkpoint synced!)
+  const handleChangeParam = useCallback(
+    (name: string, valueMm: number) => {
+      fastDebounceRef.current = true;
+      const next = rewriteParamValue(codeRef.current, name, valueMm);
+      handleEditorCodeChange(next);
+    },
+    [handleEditorCodeChange]
+  );
 
   // Add new parameter cleanly
   const handleAddParam = useCallback(() => {
@@ -1010,9 +1281,17 @@ export const App: React.FC = () => {
     [code, commitCodeWithUndo, showToast]
   );
 
-  // 3D Transform / Push-Pull Gizmo Commit -> surgical .forma rewrite!
+  // 3D Transform / Push-Pull Gizmo Commit -> surgical .forma rewrite (respects @ground pin & rotation pivot!)
   const handleGizmoCommit = useCallback(
     (payload: GizmoCommitPayload) => {
+      if (
+        (payload.kind === 'translate' || payload.kind === 'rotate') &&
+        groundedParts.has(payload.partName)
+      ) {
+        showToast(`"${payload.partName}" is grounded — unpin in Asm tab to move`, 'warn');
+        return;
+      }
+
       directActionPendingRef.current = true;
       if (payload.kind === 'translate' && payload.delta) {
         const [dx, dy, dz] = payload.delta;
@@ -1034,7 +1313,8 @@ export const App: React.FC = () => {
           payload.partName,
           rx,
           ry,
-          rz
+          rz,
+          payload.pivotOrigin
         );
         commitCodeWithUndo(nextCode, insertedSpan);
         const rotDesc = [
@@ -1072,7 +1352,7 @@ export const App: React.FC = () => {
         showToast(`${payload.kind === 'fillet' ? 'Filleted' : 'Chamfered'} ${val}mm`);
       }
     },
-    [code, commitCodeWithUndo, showToast]
+    [code, commitCodeWithUndo, groundedParts, showToast]
   );
 
   // Quick Add Primitive / Stdlib Part
@@ -1124,58 +1404,33 @@ export const App: React.FC = () => {
       anchorName: string,
       kind: 'concentric' | 'coincident_top' | 'center'
     ) => {
-      const movingIdx = parts.findIndex((p) => p.name === movingName);
-      const anchorIdx = parts.findIndex((p) => p.name === anchorName);
-      if (movingIdx === -1 || anchorIdx === -1) return;
-
-      // Prefer declarative persistent parametric mates whenever anchor is declared before moving part!
-      if (anchorIdx < movingIdx) {
-        const pipeCall =
-          kind === 'concentric'
-            ? `align_xy(${anchorName})`
-            : kind === 'coincident_top'
-              ? `sit_on(${anchorName})`
-              : `mate_center(${anchorName})`;
-        const { code: nextCode, insertedSpan } = appendPipeOperation(code, pipeCall, movingName);
-        commitCodeWithUndo(nextCode, insertedSpan);
-        showToast(`Persistent mate: ${movingName} |> ${pipeCall}`);
+      const mateKind =
+        kind === 'concentric'
+          ? 'align_xy'
+          : kind === 'coincident_top'
+            ? 'sit_on'
+            : 'mate_center';
+      const res = addDeclarativeMate(code, {
+        movingPart: movingName,
+        anchorPart: anchorName,
+        kind: mateKind,
+      });
+      if (res.error) {
+        showToast(res.error, 'warn');
         return;
       }
-
-      const moving = parts[movingIdx];
-      const anchor = parts[anchorIdx];
-
-      let sol;
-      if (kind === 'concentric') {
-        sol = solveAssemblyMate(moving, anchor, { kind: 'concentric', axis: 'Z' });
-      } else if (kind === 'coincident_top') {
-        const movingBottom =
-          moving.faces.find((f) => f.semantic === 'bottom') ??
-          moving.faces.reduce((best, f) => (f.normal[2] < best.normal[2] ? f : best), moving.faces[0]);
-        const anchorTop =
-          anchor.faces.find((f) => f.semantic === 'top') ??
-          anchor.faces.reduce((best, f) => (f.normal[2] > best.normal[2] ? f : best), anchor.faces[0]);
-        if (!movingBottom || !anchorTop) return;
-        sol = solveAssemblyMate(moving, anchor, {
-          kind: 'coincident',
-          movingFace: movingBottom,
-          anchorFace: anchorTop,
-        });
-      } else {
-        sol = solveAssemblyMate(moving, anchor, { kind: 'center_align', axes: ['X', 'Y', 'Z'] });
-      }
-
-      const { code: nextCode, insertedSpan } = applyTranslateDelta(
-        code,
-        movingName,
-        sol.dx,
-        sol.dy,
-        sol.dz
+      commitCodeWithUndo(res.code);
+      showToast(
+        res.reordered
+          ? `Mated ${movingName} |> ${res.pipeCall} (auto-reordered)`
+          : `Mated ${movingName} |> ${res.pipeCall}`
       );
-      commitCodeWithUndo(nextCode, insertedSpan);
-      showToast(`Mated: ${sol.summary}`);
+      setAssemblyHighlight({
+        partNames: [movingName, anchorName],
+        kind: 'mate',
+      });
     },
-    [code, commitCodeWithUndo, parts, showToast]
+    [code, commitCodeWithUndo, showToast]
   );
 
   const handleOpenLocalFolder = useCallback(async () => {
@@ -1275,6 +1530,8 @@ export const App: React.FC = () => {
       setGizmoMode('none');
       setMeasureActive(false);
       setSelection(null);
+      setHolePreview(null);
+      setHolePickingRefEdge(false);
       setExplodeFactor(0);
       setSketchSession({
         active: true,
@@ -1332,6 +1589,9 @@ export const App: React.FC = () => {
     setActivePresetId('custom-blank');
     setSelection(null);
     setGizmoMode('none');
+    setHolePreview(null);
+    setHolePickingRefEdge(false);
+    setAssemblyHighlight(null);
     setMeasureActive(false);
     setMeasurePoints([null, null]);
     setExplodeFactor(0);
@@ -1357,6 +1617,9 @@ export const App: React.FC = () => {
       setActivePresetId(preset.id);
       setSelection(null);
       setGizmoMode('none');
+      setHolePreview(null);
+      setHolePickingRefEdge(false);
+      setAssemblyHighlight(null);
       setMeasureActive(false);
       setMeasurePoints([null, null]);
       setExplodeFactor(0);
@@ -1378,6 +1641,9 @@ export const App: React.FC = () => {
     }
     setSelection(null);
     setGizmoMode('none');
+    setHolePreview(null);
+    setHolePickingRefEdge(false);
+    setAssemblyHighlight(null);
     setMeasurePoints([null, null]);
     setExplodeFactor(0);
     setSketchSession(IDLE_SKETCH_SESSION);
@@ -1479,7 +1745,7 @@ export const App: React.FC = () => {
   // Click a DFM overhang warning -> select & highlight that exact @face(n) in 3D!
   const handleSelectOverhangFace = useCallback(
     (partName: string, faceIndex: number) => {
-      const part = viewportParts.find((p) => p.name === partName);
+      const part = parts.find((p) => p.name === partName);
       if (!part) return;
       const face = part.faces.find((f) => f.index === faceIndex);
       if (!face) return;
@@ -1499,7 +1765,7 @@ export const App: React.FC = () => {
         suggestedSelector: face.semantic ?? geoSel,
       });
     },
-    [viewportParts]
+    [parts]
   );
 
   // Import local .step / .stp file directly into OpenCASCADE WASM worker
@@ -1701,7 +1967,7 @@ export const App: React.FC = () => {
         return { ok: true, diagnostics: [], partCount: 0 };
       }
 
-      const res = await client.build(sourceToVerify);
+      const res = await client.verifyBuild(sourceToVerify);
       const errors = res.diagnostics.filter((d) => d.severity === 'error');
       return {
         ok: errors.length === 0 && res.parts.length > 0,
@@ -2018,6 +2284,35 @@ export const App: React.FC = () => {
         run: () => setSidebarTab('tree'),
       },
       {
+        id: 'tab-assembly',
+        title: 'Open Assembly Workbench',
+        subtitle: 'Manage components, grounding, declarative mates, interference & BOM',
+        category: 'AI & Tools',
+        keywords: ['assembly', 'asm', 'mate', 'bom', 'pin', 'ground', 'collision', 'clearance'],
+        run: () => setSidebarTab('assembly'),
+      },
+      {
+        id: 'asm-explode',
+        title: 'Explode Assembly',
+        subtitle: 'Separate assembly parts smoothly on the GPU (zero OCCT rebuild)',
+        category: 'View',
+        keywords: ['explode', 'exploded', 'assembly', 'separate', 'bom'],
+        run: () => {
+          setMotionPlaying(false);
+          setPhysicsPlaying(false);
+          setExplodeFactor(0.75);
+          setSidebarTab('assembly');
+        },
+      },
+      {
+        id: 'asm-collapse',
+        title: 'Collapse Assembly',
+        subtitle: 'Restore exploded parts back to assembled pose',
+        category: 'View',
+        keywords: ['collapse', 'unexplode', 'assembly', 'reset'],
+        run: () => setExplodeFactor(0),
+      },
+      {
         id: 'tab-motion',
         title: motionPlaying ? 'Pause Mechanism Motion Simulation' : 'Simulate Mechanism / Gear Motion (60fps)',
         subtitle: 'Auto-detect meshing gears, bolts & revolute/prismatic joints',
@@ -2210,8 +2505,9 @@ export const App: React.FC = () => {
     showWallThickness,
   ]);
 
-  // Global Ergonomic CAD Hotkeys
+  // Global Ergonomic CAD Hotkeys (disabled while modals are open to prevent hotkey leaks!)
   useCadHotkeys({
+    enabled: !drawingOpen && !hotkeyModalOpen && !paletteOpen,
     isSketching: sketchSession.active,
     onToggleCommandPalette: () => setPaletteOpen((o) => !o),
     onDuplicate: () => {
@@ -2226,24 +2522,24 @@ export const App: React.FC = () => {
     onExtrude: () => {
       if (sketchSession.active) return;
       if (selection?.kind === 'face') {
-        setForcedAction('extrude');
+        triggerForcedAction('extrude');
         setGizmoMode((m) => (m === 'extrude' ? 'none' : 'extrude'));
       }
     },
     onFillet: () => {
       if (selection) {
-        setForcedAction('fillet');
+        triggerForcedAction('fillet');
         if (selection.kind === 'edge') setGizmoMode('fillet');
       }
     },
     onChamfer: () => {
       if (selection) {
-        setForcedAction('chamfer');
+        triggerForcedAction('chamfer');
         if (selection.kind === 'edge') setGizmoMode('chamfer');
       }
     },
     onHole: () => {
-      if (selection?.kind === 'face') setForcedAction('hole');
+      if (selection?.kind === 'face') triggerForcedAction('hole');
     },
     onToggleMoveGizmo: () => {
       if (sketchSession.active) return;
@@ -2312,6 +2608,11 @@ export const App: React.FC = () => {
         setHotkeyModalOpen(false);
       } else if (sketchSession.active) {
         handleCancelSketch();
+      } else if (holePickingRefEdge) {
+        setHolePickingRefEdge(false);
+      } else if (activeDirectTool) {
+        setCancelDirectToolSeq((s) => s + 1);
+        setHolePreview(null);
       } else if (measureActive || measurePoints[0]) {
         handleClearMeasure();
       } else if (gizmoMode !== 'none') {
@@ -2355,12 +2656,23 @@ export const App: React.FC = () => {
   return (
     <div
       className="forma-app"
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        if (dragDepthRef.current === 1) setIsDragOver(true);
+      }}
       onDragOver={(e) => {
         e.preventDefault();
-        setIsDragOver(true);
       }}
-      onDragLeave={() => setIsDragOver(false)}
-      onDrop={handleDrop}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        dragDepthRef.current = 0;
+        handleDrop(e);
+      }}
     >
       {/* Hidden file inputs for .forma & .step files */}
       <input
@@ -2599,7 +2911,7 @@ export const App: React.FC = () => {
           </div>
           <FormaEditor
             value={code}
-            onChange={setCode}
+            onChange={handleEditorCodeChange}
             diagnostics={diagnostics}
             highlightSpan={highlightSpan}
           />
@@ -2617,7 +2929,7 @@ export const App: React.FC = () => {
         {/* Center Pane: Interactive 3D B-Rep Viewport + 2D Sketch Overlay + Direct Manipulation Bar */}
         <section className="forma-viewport-pane">
           <Viewport3D
-            parts={viewportParts}
+            parts={parts}
             selection={selection}
             onSelect={setSelection}
             isBuilding={!kernelReady || isBuilding}
@@ -2641,6 +2953,12 @@ export const App: React.FC = () => {
             feaVisualSpec={feaVisualSpec}
             hiddenPartNames={hiddenPartNames}
             focusPartCommand={focusPartCommand}
+            holePreview={sketchSession.active ? null : holePreview}
+            holePickingRefEdge={sketchSession.active ? false : holePickingRefEdge}
+            onHoleMovePoint={handleHoleMovePoint}
+            onHolePickRefEdge={handleHolePickRefEdge}
+            assemblyHighlight={assemblyHighlight}
+            explodeOffsets={explodeOffsets}
             onSnapshotCaptured={(filename) => showToast(`Saved HD Studio PNG: ${filename}`)}
             onContextMenu={(payload) => setContextMenu(payload)}
           />
@@ -2686,11 +3004,56 @@ export const App: React.FC = () => {
             <DirectActionBar
               selection={selection}
               allPartNames={allPartNames}
+              parts={parts}
+              sourceCode={code}
               gizmoMode={gizmoMode}
               forcedAction={forcedAction}
+              cancelToolSeq={cancelDirectToolSeq}
+              onActiveToolChange={(tool) => {
+                setActiveDirectTool(tool);
+                if (tool !== 'hole') {
+                  setHolePreview(null);
+                  setHolePickingRefEdge(false);
+                }
+              }}
+              onHolePreviewChange={setHolePreview}
+              externalHolePoint={externalHolePoint}
+              externalRefEdgePick={externalRefEdgePick}
+              holePickingRefEdge={holePickingRefEdge}
+              onToggleHolePickingRefEdge={setHolePickingRefEdge}
+              onPreviewCode={(nextCode) => {
+                fastDebounceRef.current = true;
+                codeRef.current = nextCode;
+                setCode(nextCode);
+              }}
+              onRevertPreviewCode={(snapshotCode) => {
+                fastDebounceRef.current = true;
+                codeRef.current = snapshotCode;
+                setCode(snapshotCode);
+              }}
+              onCommitFromSnapshot={(baseCode, nextCode, label, span) => {
+                directActionPendingRef.current = true;
+                if (baseCode !== nextCode) {
+                  setUndoStack((hist) => [...hist.slice(-39), baseCode]);
+                  setRedoStack([]);
+                }
+                codeRef.current = nextCode;
+                setCode(nextCode);
+                if (span) {
+                  setHighlightSpan(span);
+                  window.setTimeout(() => setHighlightSpan(null), 1800);
+                }
+                setSelection(null);
+                setGizmoMode('none');
+                setHolePreview(null);
+                setHolePickingRefEdge(false);
+                showToast(label);
+              }}
               onClearSelection={() => {
                 setSelection(null);
                 setGizmoMode('none');
+                setHolePreview(null);
+                setHolePickingRefEdge(false);
               }}
               onApplyPipe={handleApplyPipe}
               onInsertPrimitive={handleInsertPrimitive}
@@ -2771,10 +3134,10 @@ export const App: React.FC = () => {
           )}
         </section>
 
-        {/* Right Sidebar: Params / Tree / DFM / AI Co-Designer / Inspector */}
+        {/* Right Sidebar: Params / Tree / Asm / Sim / AI / Export */}
         <aside
           className="forma-sidebar"
-          style={{ width: sidebarTab === 'ai' ? 352 : 304, flexShrink: 0, transition: 'width 160ms ease' }}
+          style={{ width: sidebarTab === 'ai' ? 360 : 336, flexShrink: 0, transition: 'width 160ms ease' }}
         >
           <div className="forma-sidebar-tabs" role="tablist">
             <button
@@ -2802,10 +3165,27 @@ export const App: React.FC = () => {
             <button
               type="button"
               role="tab"
+              aria-selected={sidebarTab === 'assembly'}
+              className={`forma-sidebar-tab ${sidebarTab === 'assembly' ? 'forma-sidebar-tab--active' : ''}`}
+              onClick={() => setSidebarTab('assembly')}
+              title="Assembly Workbench — Components, Grounding, Mates, Interference & BOM"
+            >
+              <Boxes size={12} />
+              <span>Asm</span>
+              {clearanceReport && clearanceReport.collisionCount > 0 && (
+                <span
+                  className="forma-sidebar-tab-dot"
+                  title={`${clearanceReport.collisionCount} assembly collision${clearanceReport.collisionCount === 1 ? '' : 's'}`}
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={sidebarTab === 'dfm'}
               className={`forma-sidebar-tab ${sidebarTab === 'dfm' ? 'forma-sidebar-tab--active' : ''}`}
               onClick={() => setSidebarTab('dfm')}
-              title="Simulate Motion, DFM, Mass, Overhangs & Assembly Clearance"
+              title="Simulate Motion, DFM, Mass, Overhangs & Structural FEA"
             >
               <Gauge size={12} />
               <span>Sim</span>
@@ -2877,6 +3257,75 @@ export const App: React.FC = () => {
                 onFocusPart={handleFocusPart}
                 rollbackTarget={rollbackTarget}
                 onChangeRollback={handleChangeRollback}
+              />
+            )}
+
+            {sidebarTab === 'assembly' && (
+              <AssemblyPanel
+                source={code}
+                parts={parts}
+                dfmReport={dfmReport}
+                clearanceReport={clearanceReport}
+                selectedPartName={selection?.partName ?? null}
+                hiddenPartNames={hiddenPartNames}
+                explodeFactor={explodeFactor}
+                onChangeExplodeFactor={setExplodeFactor}
+                explodeMode={explodeMode}
+                onChangeExplodeMode={setExplodeMode}
+                clearanceThresholdMm={clearanceThresholdMm}
+                onChangeClearanceThresholdMm={setClearanceThresholdMm}
+                isMotionPlaying={motionPlaying}
+                onStopMotion={() => {
+                  setMotionPlaying(false);
+                  setMotionTimeSec(0);
+                }}
+                activeHighlight={assemblyHighlight}
+                onHighlightAssembly={setAssemblyHighlight}
+                onApplyCode={(nextCode, toastLabel, span) => {
+                  commitCodeWithUndo(nextCode, span);
+                  showToast(toastLabel);
+                }}
+                onFocusSpan={handleFocusSpan}
+                onSelectPartName={handleSelectPartByName}
+                onToggleHidePart={handleToggleHidePart}
+                onIsolatePart={handleIsolatePart}
+                onShowAllParts={handleShowAllParts}
+                onFocusPart={handleFocusPart}
+                onActivateGizmo={(partName, mode) => {
+                  if (groundedParts.has(partName)) {
+                    showToast(`"${partName}" is grounded — unpin in Asm tab to move`, 'warn');
+                    return;
+                  }
+                  handleSelectPartByName(partName);
+                  setGizmoMode(mode);
+                }}
+                onInsertPrimitive={handleInsertPrimitive}
+                onImportStepClick={handleImportStepClick}
+                importedStepNames={importedStepNames}
+                onRemoveStepAsset={handleRemoveStepAsset}
+                onOpenLocalFolder={() => void handleOpenLocalFolder()}
+                localFolderName={localProject?.rootName ?? null}
+                projectFormaFiles={
+                  localProject ? Object.keys(localProject.files).sort() : []
+                }
+                activeProjectFile={activeProjectFile}
+                onSelectProjectFile={(relPath) => {
+                  if (!localProject) return;
+                  if (activeProjectFile) {
+                    localProject.files[activeProjectFile] = code;
+                  }
+                  setActiveProjectFile(relPath);
+                  commitCodeWithUndo(localProject.files[relPath] ?? '');
+                }}
+                onOpenDrawingSheet={() => setDrawingOpen(true)}
+                onExportBomCsv={(csv, filename) => {
+                  triggerBinaryDownload(
+                    new TextEncoder().encode(csv),
+                    filename,
+                    'text/csv;charset=utf-8'
+                  );
+                  showToast(`Exported ${filename}`);
+                }}
               />
             )}
 
@@ -3066,7 +3515,9 @@ export const App: React.FC = () => {
                     meshQuality={femReport?.meshQuality ?? null}
                     brepMeshAudit={brepMeshAudit}
                     convergenceResult={convergenceResult}
+                    convergenceRunning={convergenceRunning}
                     onRunConvergence={handleRunConvergence}
+                    onRunConvergenceStudy={handleRunConvergence}
                   />
                 )}
               </div>
@@ -3120,13 +3571,13 @@ export const App: React.FC = () => {
         onSketchFace={() => handleStartSketch('face')}
         onSketchXY={() => handleStartSketch('XY')}
         onPushPull={() => {
-          setForcedAction('extrude');
+          triggerForcedAction('extrude');
           setGizmoMode('extrude');
         }}
-        onHole={() => setForcedAction('hole')}
-        onShell={() => setForcedAction('shell')}
-        onFillet={() => setForcedAction('fillet')}
-        onChamfer={() => setForcedAction('chamfer')}
+        onHole={() => triggerForcedAction('hole')}
+        onShell={() => triggerForcedAction('shell')}
+        onFillet={() => triggerForcedAction('fillet')}
+        onChamfer={() => triggerForcedAction('chamfer')}
         onMovePart={(partName) => {
           handleSelectPartByName(partName);
           setGizmoMode('translate');
@@ -3163,6 +3614,7 @@ export const App: React.FC = () => {
           (activePresetId === 'custom-blank' ? 'Custom Design' : activePresetId)
         }
         parts={parts}
+        partsKey={partsKey}
         dfmReport={dfmReport}
         onClose={() => setDrawingOpen(false)}
       />

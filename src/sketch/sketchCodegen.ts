@@ -295,9 +295,142 @@ export function isValidSketchShape(shape: SketchShape): boolean {
   }
 }
 
-/** Filter a list of sketch shapes down to valid closed profiles ready for extrusion/revolve. */
+const CHAIN_ENDPOINT_TOL_MM = 0.25;
+
+interface OpenCurveSegment {
+  id: string;
+  pts: [number, number][];
+  start: [number, number];
+  end: [number, number];
+}
+
+function ptsWithinTol(a: [number, number], b: [number, number], tol = CHAIN_ENDPOINT_TOL_MM): boolean {
+  return Math.hypot(a[0] - b[0], a[1] - b[1]) <= tol;
+}
+
+function polylineLength2D(pts: [number, number][]): number {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  }
+  return total;
+}
+
+/**
+ * Chains connected non-construction open curves (3-point arcs, open polylines, open splines)
+ * whose endpoints meet within `CHAIN_ENDPOINT_TOL_MM` into watertight closed `polyline` contours.
+ * Standalone open arcs/polylines that do not close a loop remain excluded.
+ */
+function chainOpenContours(shapes: SketchShape[]): SketchShape[] {
+  const openSegs: OpenCurveSegment[] = [];
+
+  for (const shape of shapes) {
+    if (shape.construction) continue;
+    let pts: [number, number][] | null = null;
+    if (shape.kind === 'arc') {
+      pts = sampleThreePointArc(shape.start, shape.mid, shape.end, 20);
+    } else if (shape.kind === 'polyline' && !shape.closed) {
+      pts = shape.points.filter(
+        (p): p is [number, number] => Number.isFinite(p[0]) && Number.isFinite(p[1])
+      );
+    } else if (shape.kind === 'spline' && !shape.closed) {
+      pts = sampleSplinePoints(shape.points, false, 8);
+    }
+    if (!pts || pts.length < 2) continue;
+    if (polylineLength2D(pts) <= ZERO_EPS) continue;
+    openSegs.push({
+      id: shape.id,
+      pts,
+      start: pts[0],
+      end: pts[pts.length - 1],
+    });
+  }
+
+  if (openSegs.length === 0) return [];
+
+  const used = new Uint8Array(openSegs.length);
+  const closedContours: SketchShape[] = [];
+  const maxDfsSteps = 4096;
+
+  for (let seed = 0; seed < openSegs.length; seed++) {
+    if (used[seed]) continue;
+
+    const visited = new Uint8Array(openSegs.length);
+    visited[seed] = 1;
+    const path: Array<{ idx: number; reversed: boolean }> = [{ idx: seed, reversed: false }];
+    const target = openSegs[seed].start;
+    let steps = 0;
+
+    const dfs = (tip: [number, number]): boolean => {
+      if (++steps > maxDfsSteps) return false;
+      if (ptsWithinTol(tip, target)) {
+        if (path.length >= 2 || openSegs[seed].pts.length >= 3) {
+          return true;
+        }
+      }
+      if (path.length >= 64) return false;
+
+      for (let j = seed + 1; j < openSegs.length; j++) {
+        if (used[j] || visited[j]) continue;
+        const seg = openSegs[j];
+        if (ptsWithinTol(tip, seg.start)) {
+          visited[j] = 1;
+          path.push({ idx: j, reversed: false });
+          if (dfs(seg.end)) return true;
+          path.pop();
+          visited[j] = 0;
+        } else if (ptsWithinTol(tip, seg.end)) {
+          visited[j] = 1;
+          path.push({ idx: j, reversed: true });
+          if (dfs(seg.start)) return true;
+          path.pop();
+          visited[j] = 0;
+        }
+      }
+      return false;
+    };
+
+    if (dfs(openSegs[seed].end)) {
+      const stitched: [number, number][] = [];
+      for (const step of path) {
+        const segPts = step.reversed
+          ? openSegs[step.idx].pts.slice().reverse()
+          : openSegs[step.idx].pts;
+        for (let k = 0; k < segPts.length; k++) {
+          const pt = segPts[k];
+          if (stitched.length > 0 && k === 0 && ptsWithinTol(stitched[stitched.length - 1], pt)) {
+            continue;
+          }
+          stitched.push(pt);
+        }
+      }
+
+      const cleaned = cleanClosedPolylinePoints(stitched);
+      if (cleaned.length >= 3 && computePolygonMetrics(cleaned).area > 1e-4) {
+        for (const step of path) {
+          used[step.idx] = 1;
+        }
+        closedContours.push({
+          id: `chained_${path.map((p) => openSegs[p.idx].id).join('_')}`,
+          kind: 'polyline',
+          points: cleaned,
+          closed: true,
+        });
+      }
+    }
+  }
+
+  return closedContours;
+}
+
+/**
+ * Filter a list of sketch shapes down to valid closed profiles ready for extrusion/revolve,
+ * automatically chaining connected open arcs, lines, and splines that form closed loops.
+ */
 export function getValidSketchShapes(shapes: SketchShape[]): SketchShape[] {
-  return shapes.filter(isValidSketchShape);
+  const closedDirect = shapes.filter(isValidSketchShape);
+  const chained = chainOpenContours(shapes);
+  return chained.length > 0 ? [...closedDirect, ...chained] : closedDirect;
 }
 
 /** Compile a single valid `SketchShape` into its idiomatic 2D `.forma` profile call. */
@@ -720,24 +853,69 @@ function buildExtrudeCall(
 ): string {
   const hStr = formatDim(signedHeightMm);
   const atOrigin = isOriginAtZero(plane.origin);
+  const pocketSuffix = isPocket ? ', pocket: true' : '';
 
   if (plane.cardinal === 'XY' && atOrigin && plane.normal[2] > 0.99) {
-    return `extrude(h: ${hStr}mm)`;
+    return `extrude(h: ${hStr}mm${pocketSuffix})`;
   }
 
   if (
     (plane.cardinal === 'XZ' || plane.cardinal === 'YZ') &&
     atOrigin
   ) {
-    return `extrude(h: ${hStr}mm, plane: ${plane.cardinal})`;
+    return `extrude(h: ${hStr}mm, plane: ${plane.cardinal}${pocketSuffix})`;
   }
 
   const [ox, oy, oz] = plane.origin.map(formatDim);
   const [nx, ny, nz] = plane.normal.map(formatAxisComponent);
   const [ux, uy, uz] = plane.uAxis.map(formatAxisComponent);
-  const pocketSuffix = isPocket ? ', pocket: true' : '';
 
   return `extrude(h: ${hStr}mm, origin: [${ox}mm, ${oy}mm, ${oz}mm], normal: [${nx}, ${ny}, ${nz}], u_axis: [${ux}, ${uy}, ${uz}]${pocketSuffix})`;
+}
+
+/**
+ * Build the plane-aware `on_plane(...) |> revolve(...)` pipe stage for a sketch plane.
+ * - On default `XZ` at origin, omits `on_plane(...)` since `revolve()` defaults to XZ around Z.
+ * - On `XY`, `YZ`, or arbitrary 3D planes, emits `on_plane(...)` and sets `axis:` to the
+ *   sketch plane's in-plane vertical centerline (`vAxis`) whenever it differs from `+Z`.
+ */
+function buildRevolveStage(plane: SketchPlane, angleDeg: number): string {
+  const angleStr = formatDim(angleDeg);
+  const atOrigin = isOriginAtZero(plane.origin);
+
+  if (plane.cardinal === 'XZ' && atOrigin) {
+    return `revolve(angle: ${angleStr}deg)`;
+  }
+
+  let onPlaneCall: string;
+  if (plane.cardinal === 'XY' && atOrigin && plane.normal[2] > 0.99) {
+    onPlaneCall = 'on_plane(XY)';
+  } else if (plane.cardinal === 'YZ' && atOrigin) {
+    onPlaneCall = 'on_plane(YZ)';
+  } else {
+    const [ox, oy, oz] = plane.origin.map(formatDim);
+    const [nx, ny, nz] = plane.normal.map(formatAxisComponent);
+    const [ux, uy, uz] = plane.uAxis.map(formatAxisComponent);
+    onPlaneCall = `on_plane(origin: [${ox}mm, ${oy}mm, ${oz}mm], normal: [${nx}, ${ny}, ${nz}], u_axis: [${ux}, ${uy}, ${uz}])`;
+  }
+
+  const vLen = Math.hypot(plane.vAxis[0], plane.vAxis[1], plane.vAxis[2]) || 1;
+  const vx = plane.vAxis[0] / vLen;
+  const vy = plane.vAxis[1] / vLen;
+  const vz = plane.vAxis[2] / vLen;
+
+  let axisSuffix = '';
+  if (Math.abs(vz) > 0.9999) {
+    axisSuffix = '';
+  } else if (Math.abs(vx) > 0.9999) {
+    axisSuffix = ', axis: X';
+  } else if (Math.abs(vy) > 0.9999) {
+    axisSuffix = ', axis: Y';
+  } else {
+    axisSuffix = `, axis: [${formatAxisComponent(vx)}, ${formatAxisComponent(vy)}, ${formatAxisComponent(vz)}]`;
+  }
+
+  return `${onPlaneCall} |> revolve(angle: ${angleStr}deg${axisSuffix})`;
 }
 
 /**
@@ -825,22 +1003,95 @@ export function generateSketchCode(
         ? opts.revolveAngleDeg
         : 360;
     const angle = Math.max(5, Math.min(360, rawAngle));
-    const revolveCall = `revolve(angle: ${formatDim(angle)}deg)`;
+    const revolveStage = buildRevolveStage(session.plane, angle);
 
-    const solidExprs: string[] = [];
-    for (const shape of validShapes) {
+    const compiledItems: Array<{
+      shape: SketchShape;
+      profile: string;
+      metrics: Shape2DMetrics | null;
+      origIndex: number;
+    }> = [];
+
+    for (let i = 0; i < validShapes.length; i++) {
+      const shape = validShapes[i];
       const profile = compileShapeProfile(shape);
       if (!profile) continue;
-      solidExprs.push(`${profile} |> ${revolveCall}`);
+      compiledItems.push({
+        shape,
+        profile,
+        metrics: computeShape2DMetrics(shape),
+        origIndex: i,
+      });
     }
 
-    if (solidExprs.length === 0) {
+    if (compiledItems.length === 0) {
       return {
         expression: '',
         partBaseName: 'revolved_part',
         isCut: false,
       };
     }
+
+    // Classify contour nesting depth (even-odd CAD rule) so nested inner holes
+    // are cleanly subtracted in 2D before revolving (works cleanly for both 360° & partial angles).
+    const withDepth = compiledItems.map((item, idx) => {
+      let depth = 0;
+      if (item.metrics) {
+        for (let j = 0; j < compiledItems.length; j++) {
+          if (j === idx) continue;
+          const other = compiledItems[j];
+          if (!other.metrics) continue;
+          if (isShapeStrictlyInside(item.shape, item.metrics, other.shape, other.metrics)) {
+            depth++;
+          }
+        }
+      }
+      return { ...item, depth };
+    });
+
+    const holesByParentIdx = new Map<number, string[]>();
+    for (let i = 0; i < withDepth.length; i++) {
+      const item = withDepth[i];
+      if (item.depth % 2 === 1 && item.metrics) {
+        let bestParent = -1;
+        let bestArea = Infinity;
+        for (let j = 0; j < withDepth.length; j++) {
+          if (j === i) continue;
+          const cand = withDepth[j];
+          if (cand.depth !== item.depth - 1 || !cand.metrics) continue;
+          if (
+            cand.metrics.area < bestArea &&
+            isShapeStrictlyInside(item.shape, item.metrics, cand.shape, cand.metrics)
+          ) {
+            bestArea = cand.metrics.area;
+            bestParent = j;
+          }
+        }
+        if (bestParent !== -1) {
+          const list = holesByParentIdx.get(bestParent) ?? [];
+          list.push(item.profile);
+          holesByParentIdx.set(bestParent, list);
+        }
+      }
+    }
+
+    const solidEntries = withDepth
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => item.depth % 2 === 0)
+      .sort((a, b) =>
+        a.item.depth !== b.item.depth
+          ? a.item.depth - b.item.depth
+          : a.item.origIndex - b.item.origIndex
+      );
+
+    const solidExprs = solidEntries.map(({ item, idx }) => {
+      const holes = holesByParentIdx.get(idx) ?? [];
+      const profileWithHoles =
+        holes.length > 0
+          ? `${item.profile}${holes.map((h) => ` |> cut(${h})`).join('')}`
+          : item.profile;
+      return `${profileWithHoles} |> ${revolveStage}`;
+    });
 
     const expression =
       solidExprs.length === 1

@@ -170,20 +170,25 @@ export function createPlaneFromFace(
   const ny = normal[1] / nLen;
   const nz = normal[2] / nLen;
 
-  // Choose stable reference up vector not parallel to normal
-  const ref: [number, number, number] = Math.abs(nz) > 0.9 ? [0, 1, 0] : [0, 0, 1];
-  // uAxis = normalize(ref × normal) or (normal × ref) so XY top face gets u=+X, v=+Y
+  // Choose stable reference vector not parallel to normal and build an exact orthonormal basis
+  const cleanZero = (v: number): number => (Math.abs(v) < 1e-12 ? 0 : v);
   let ux: number;
   let uy: number;
   let uz: number;
   if (Math.abs(nz) > 0.9) {
-    // Near horizontal face (top or bottom): u = +X (or -X on bottom), v = +Y
-    ux = nz >= 0 ? 1 : -1;
-    uy = 0;
-    uz = 0;
+    // Near-horizontal or gently sloped face: seed u with ±X, then Gram-Schmidt orthogonalize against normal
+    const sx = nz >= 0 ? 1 : -1;
+    const dot = sx * nx;
+    ux = sx - dot * nx;
+    uy = -dot * ny;
+    uz = -dot * nz;
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    ux /= uLen;
+    uy /= uLen;
+    uz /= uLen;
   } else {
-    // Vertical or angled face: u = normalize(ref × n) -> wait: for front face n=(0,-1,0), ref=(0,0,1):
-    // u = normalize(n × ref) = (-1,0,0)... we want u=+X for front face n=(0,-1,0), so ref × n = (1,0,0)!
+    // Vertical or angled face: u = normalize([0,0,1] × n) -> front face n=(0,-1,0) gets u=+X, v=+Z
+    const ref: [number, number, number] = [0, 0, 1];
     ux = ref[1] * nz - ref[2] * ny;
     uy = ref[2] * nx - ref[0] * nz;
     uz = ref[0] * ny - ref[1] * nx;
@@ -193,7 +198,7 @@ export function createPlaneFromFace(
     uz /= uLen;
   }
 
-  // vAxis = normal × uAxis (right-handed: u × v = normal)
+  // vAxis = normalize(normal × uAxis) (strictly right-handed: u × v = normal)
   const vx = ny * uz - nz * uy;
   const vy = nz * ux - nx * uz;
   const vz = nx * uy - ny * ux;
@@ -210,9 +215,9 @@ export function createPlaneFromFace(
 
   return {
     origin,
-    normal: [nx, ny, nz],
-    uAxis: [ux, uy, uz],
-    vAxis: [vx / vLen, vy / vLen, vz / vLen],
+    normal: [cleanZero(nx), cleanZero(ny), cleanZero(nz)],
+    uAxis: [cleanZero(ux), cleanZero(uy), cleanZero(uz)],
+    vAxis: [cleanZero(vx / vLen), cleanZero(vy / vLen), cleanZero(vz / vLen)],
     label,
     cardinal,
     partName,

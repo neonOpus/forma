@@ -90,6 +90,16 @@ const TRI_STRIDE = 16;
 const BVH_LEAF_SIZE = 8;
 const BVH_MAX_DEPTH = 60;
 const NODE_BOUNDS_STRIDE = 5; // [minU, maxU, minV, maxV, maxD]
+const MAX_SEGMENT_CANDIDATES = 64;
+
+/** Smooth dihedral cosine bounds for curved-surface silhouette extraction (dihedral in ~0.26°..30°) */
+const SILHOUETTE_MIN_COS = Math.cos((30 * Math.PI) / 180); // ~0.8660254
+const SILHOUETTE_MAX_COS = 0.99999;
+const VERT_WELD_SCALE = 1e4;
+
+const HLR_CACHE_LIMIT = 32;
+const SECTION_CACHE_LIMIT = 16;
+const SMOOTH_EDGE_CACHE_LIMIT = 64;
 
 function quantize(v: number): number {
   const q = Math.round(v * DEDUP_SCALE);
@@ -138,6 +148,326 @@ function projectPoint3D(
       ];
   }
 }
+
+function getViewDirection(view: HlrView): readonly [number, number, number] {
+  switch (view) {
+    case 'top':
+      return [0, 0, 1];
+    case 'front':
+      return [0, -1, 0];
+    case 'right':
+      return [1, 0, 0];
+    case 'iso':
+      return [ISO_INV_SQRT3, -ISO_INV_SQRT3, ISO_INV_SQRT3];
+  }
+}
+
+function nextPow2(n: number): number {
+  let p = 16;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+// ============================================================================
+// Fast Parts Fingerprinting & View-Independent Smooth-Edge Table (for Silhouettes)
+// ============================================================================
+
+function hashFloat32(arr: Float32Array | undefined, seed: number): number {
+  if (!arr || arr.length === 0) return seed;
+  let h = seed >>> 0;
+  const len = arr.length;
+  h = Math.imul(h ^ len, 16777619) >>> 0;
+  const step = Math.max(1, Math.floor(len / 40));
+  for (let i = 0; i < len; i += step) {
+    const v = arr[i];
+    const q = Number.isFinite(v) ? Math.round(v * 1e4) | 0 : 0x7fffffff;
+    h = Math.imul(h ^ q, 16777619) >>> 0;
+  }
+  const last = arr[len - 1];
+  h = Math.imul(h ^ (Number.isFinite(last) ? Math.round(last * 1e4) | 0 : 0x7fffffff), 16777619) >>> 0;
+  return h;
+}
+
+function hashUint32(arr: Uint32Array | undefined, seed: number): number {
+  if (!arr || arr.length === 0) return seed;
+  let h = seed >>> 0;
+  const len = arr.length;
+  h = Math.imul(h ^ len, 16777619) >>> 0;
+  const step = Math.max(1, Math.floor(len / 40));
+  for (let i = 0; i < len; i += step) {
+    h = Math.imul(h ^ (arr[i] | 0), 16777619) >>> 0;
+  }
+  h = Math.imul(h ^ (arr[len - 1] | 0), 16777619) >>> 0;
+  return h;
+}
+
+function computePartMeshKey(part: TessellatedPart): string {
+  const pos = part.positions;
+  const idx = part.indices;
+  const hPos = hashFloat32(pos, 2166136261);
+  const hIdx = hashUint32(idx, 2166136261);
+  return `${pos ? pos.length : 0}:${idx ? idx.length : 0}:${hPos.toString(36)}:${hIdx.toString(36)}`;
+}
+
+function computeHlrPartsFingerprint(parts: TessellatedPart[]): string {
+  if (parts.length === 0) return 'empty';
+  let h = 2166136261 >>> 0;
+  const tokens: string[] = [];
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p];
+    const meshKey = computePartMeshKey(part);
+    const edges = Array.isArray(part.edges) ? part.edges : [];
+    let eHash = (2166136261 ^ edges.length) >>> 0;
+    const eStep = Math.max(1, Math.floor(edges.length / 24));
+    for (let e = 0; e < edges.length; e += eStep) {
+      const edge = edges[e];
+      if (!edge || !Array.isArray(edge.points)) continue;
+      const pts = edge.points;
+      const kindCode = edge.edgeKind === 'seam' ? 1 : edge.edgeKind === 'smooth' ? 2 : 3;
+      eHash = Math.imul(eHash ^ pts.length ^ (kindCode << 24), 16777619) >>> 0;
+      if (pts.length >= 6) {
+        const pStep = Math.max(1, Math.floor(pts.length / 12));
+        for (let k = 0; k < pts.length; k += pStep) {
+          const v = pts[k];
+          eHash = Math.imul(eHash ^ (Number.isFinite(v) ? Math.round(v * 1e3) | 0 : 0), 16777619) >>> 0;
+        }
+        const tail = pts[pts.length - 1];
+        eHash = Math.imul(eHash ^ (Number.isFinite(tail) ? Math.round(tail * 1e3) | 0 : 0), 16777619) >>> 0;
+      }
+    }
+    h = Math.imul(h ^ eHash, 16777619) >>> 0;
+    tokens.push(`${part.id ?? p}|${part.name ?? ''}|${meshKey}|${edges.length}:${eHash.toString(36)}`);
+  }
+  return `${parts.length}:${h.toString(36)}:${tokens.join(';')}`;
+}
+
+/**
+ * View-independent table of smooth curved-surface shared edges for a part.
+ * For purely planar boxes/prisms `count === 0`, making per-view silhouette checks O(1).
+ * Layout per smooth edge i:
+ *  - `coords[i * 6 + 0..5]`: [ax, ay, az, bx, by, bz]
+ *  - `normals[i * 6 + 0..5]`: [n0x, n0y, n0z, n1x, n1y, n1z]
+ */
+interface PartSmoothEdgeTable {
+  count: number;
+  coords: Float32Array;
+  normals: Float32Array;
+}
+
+const _smoothEdgeByRef = new WeakMap<Float32Array, { key: string; table: PartSmoothEdgeTable }>();
+const _smoothEdgeLru = new Map<string, PartSmoothEdgeTable>();
+
+function buildPartSmoothEdgeTable(part: TessellatedPart): PartSmoothEdgeTable {
+  const pos = part.positions;
+  const idx = part.indices;
+  if (!pos || !idx || pos.length < 9 || idx.length < 6) {
+    return { count: 0, coords: new Float32Array(0), normals: new Float32Array(0) };
+  }
+
+  const rawVertCount = Math.floor(pos.length / 3);
+  const triCount = Math.floor(idx.length / 3);
+
+  // 1. Weld coincident split-face vertices to 1e-4 mm via open-addressed TypedArray table
+  const vCap = nextPow2(Math.max(16, rawVertCount * 2));
+  const vMask = vCap - 1;
+  const vQx = new Int32Array(vCap);
+  const vQy = new Int32Array(vCap);
+  const vQz = new Int32Array(vCap);
+  const vCanon = new Int32Array(vCap).fill(-1);
+  const rawToCanon = new Int32Array(rawVertCount).fill(-1);
+  let canonCount = 0;
+
+  const resolveVert = (rawIdx: number): number => {
+    const cached = rawToCanon[rawIdx];
+    if (cached !== -1) return cached;
+    const o = rawIdx * 3;
+    const qx = Math.round(pos[o] * VERT_WELD_SCALE) | 0;
+    const qy = Math.round(pos[o + 1] * VERT_WELD_SCALE) | 0;
+    const qz = Math.round(pos[o + 2] * VERT_WELD_SCALE) | 0;
+    let slot =
+      (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & vMask;
+    while (true) {
+      const existing = vCanon[slot];
+      if (existing === -1) {
+        const id = canonCount++;
+        vQx[slot] = qx;
+        vQy[slot] = qy;
+        vQz[slot] = qz;
+        vCanon[slot] = id;
+        rawToCanon[rawIdx] = id;
+        return id;
+      }
+      if (vQx[slot] === qx && vQy[slot] === qy && vQz[slot] === qz) {
+        rawToCanon[rawIdx] = existing;
+        return existing;
+      }
+      slot = (slot + 1) & vMask;
+    }
+  };
+
+  // 2. Open-addressed undirected edge table recording adjacent triangles (up to 2)
+  const eCap = nextPow2(Math.max(32, triCount * 4));
+  const eMask = eCap - 1;
+  const eLo = new Int32Array(eCap).fill(-1);
+  const eHi = new Int32Array(eCap);
+  const eTri0 = new Int32Array(eCap);
+  const eTri1 = new Int32Array(eCap).fill(-1);
+  const eCount = new Uint8Array(eCap);
+  const eRawA = new Int32Array(eCap);
+  const eRawB = new Int32Array(eCap);
+  const usedSlots = new Int32Array(triCount * 3);
+  let usedCount = 0;
+
+  const triNx = new Float32Array(triCount);
+  const triNy = new Float32Array(triCount);
+  const triNz = new Float32Array(triCount);
+
+  const registerEdge = (cA: number, cB: number, rA: number, rB: number, triIdx: number): void => {
+    if (cA === cB) return;
+    const lo = cA < cB ? cA : cB;
+    const hi = cA < cB ? cB : cA;
+    let slot = (Math.imul(lo, 2654435761) ^ Math.imul(hi, 2246822519)) & eMask;
+    while (true) {
+      const curLo = eLo[slot];
+      if (curLo === -1) {
+        eLo[slot] = lo;
+        eHi[slot] = hi;
+        eTri0[slot] = triIdx;
+        eCount[slot] = 1;
+        eRawA[slot] = rA;
+        eRawB[slot] = rB;
+        usedSlots[usedCount++] = slot;
+        return;
+      }
+      if (curLo === lo && eHi[slot] === hi) {
+        const prev = eCount[slot];
+        if (prev === 1) {
+          eTri1[slot] = triIdx;
+          eCount[slot] = 2;
+        } else if (prev < 255) {
+          eCount[slot] = prev + 1;
+        }
+        return;
+      }
+      slot = (slot + 1) & eMask;
+    }
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const tOff = t * 3;
+    const i0 = idx[tOff];
+    const i1 = idx[tOff + 1];
+    const i2 = idx[tOff + 2];
+    if (i0 >= rawVertCount || i1 >= rawVertCount || i2 >= rawVertCount) continue;
+
+    const x0 = pos[i0 * 3], y0 = pos[i0 * 3 + 1], z0 = pos[i0 * 3 + 2];
+    const x1 = pos[i1 * 3], y1 = pos[i1 * 3 + 1], z1 = pos[i1 * 3 + 2];
+    const x2 = pos[i2 * 3], y2 = pos[i2 * 3 + 1], z2 = pos[i2 * 3 + 2];
+    if (
+      !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1) ||
+      !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)
+    ) {
+      continue;
+    }
+
+    const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+    const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    const nLenSq = nx * nx + ny * ny + nz * nz;
+    if (nLenSq <= 1e-20) continue;
+
+    const invN = 1 / Math.sqrt(nLenSq);
+    triNx[t] = nx * invN;
+    triNy[t] = ny * invN;
+    triNz[t] = nz * invN;
+
+    const c0 = resolveVert(i0);
+    const c1 = resolveVert(i1);
+    const c2 = resolveVert(i2);
+    registerEdge(c0, c1, i0, i1, t);
+    registerEdge(c1, c2, i1, i2, t);
+    registerEdge(c2, c0, i2, i0, t);
+  }
+
+  // 3. Retain strictly smooth curved manifold edges (0.866 < dot(n0, n1) < 0.99999)
+  //    Excludes both coplanar flat-face diagonals (dot == 1) and sharp creases (already in part.edges).
+  const smoothSlots: number[] = [];
+  for (let i = 0; i < usedCount; i++) {
+    const slot = usedSlots[i];
+    if (eCount[slot] !== 2) continue;
+    const t0 = eTri0[slot];
+    const t1 = eTri1[slot];
+    const dot =
+      triNx[t0] * triNx[t1] + triNy[t0] * triNy[t1] + triNz[t0] * triNz[t1];
+    if (dot > SILHOUETTE_MIN_COS && dot < SILHOUETTE_MAX_COS) {
+      smoothSlots.push(slot);
+    }
+  }
+
+  const count = smoothSlots.length;
+  if (count === 0) {
+    return { count: 0, coords: new Float32Array(0), normals: new Float32Array(0) };
+  }
+
+  const coords = new Float32Array(count * 6);
+  const normals = new Float32Array(count * 6);
+  for (let i = 0; i < count; i++) {
+    const slot = smoothSlots[i];
+    const rA = eRawA[slot] * 3;
+    const rB = eRawB[slot] * 3;
+    const t0 = eTri0[slot];
+    const t1 = eTri1[slot];
+    const o = i * 6;
+    coords[o] = pos[rA];
+    coords[o + 1] = pos[rA + 1];
+    coords[o + 2] = pos[rA + 2];
+    coords[o + 3] = pos[rB];
+    coords[o + 4] = pos[rB + 1];
+    coords[o + 5] = pos[rB + 2];
+
+    normals[o] = triNx[t0];
+    normals[o + 1] = triNy[t0];
+    normals[o + 2] = triNz[t0];
+    normals[o + 3] = triNx[t1];
+    normals[o + 4] = triNy[t1];
+    normals[o + 5] = triNz[t1];
+  }
+
+  return { count, coords, normals };
+}
+
+function getOrBuildPartSmoothEdgeTable(part: TessellatedPart): PartSmoothEdgeTable {
+  const pos = part.positions;
+  if (!pos || pos.length < 9) {
+    return { count: 0, coords: new Float32Array(0), normals: new Float32Array(0) };
+  }
+  const key = computePartMeshKey(part);
+  const byRef = _smoothEdgeByRef.get(pos);
+  if (byRef && byRef.key === key) {
+    return byRef.table;
+  }
+  const cached = _smoothEdgeLru.get(key);
+  if (cached) {
+    _smoothEdgeLru.delete(key);
+    _smoothEdgeLru.set(key, cached);
+    _smoothEdgeByRef.set(pos, { key, table: cached });
+    return cached;
+  }
+  const table = buildPartSmoothEdgeTable(part);
+  _smoothEdgeLru.set(key, table);
+  if (_smoothEdgeLru.size > SMOOTH_EDGE_CACHE_LIMIT) {
+    const oldest = _smoothEdgeLru.keys().next().value;
+    if (oldest !== undefined) _smoothEdgeLru.delete(oldest);
+  }
+  _smoothEdgeByRef.set(pos, { key, table });
+  return table;
+}
+
+const _hlrViewCache = new Map<string, HlrProjectionResult>();
+const _sectionSliceCache = new Map<string, SectionSliceResult>();
 
 function computeAssemblyDiag(parts: TessellatedPart[]): number {
   let minX = Infinity;
@@ -207,6 +537,7 @@ class ScreenBvh2D {
   private readonly nodeRight: Int32Array;
   private readonly nodeCount: Int32Array;
   private readonly queryStack: Int32Array;
+  private readonly candTris: Int32Array;
   private totalNodes = 0;
 
   constructor(triData: Float64Array, triCount: number) {
@@ -214,6 +545,7 @@ class ScreenBvh2D {
     this.triData = triData;
     this.triIndices = new Int32Array(triCount);
     this.queryStack = new Int32Array(128);
+    this.candTris = new Int32Array(MAX_SEGMENT_CANDIDATES);
 
     if (triCount === 0) {
       this.nodeBounds = new Float64Array(0);
@@ -449,6 +781,153 @@ class ScreenBvh2D {
 
     return false;
   }
+
+  /**
+   * Collects all BVH triangles overlapping a segment's 2D AABB `[minU..maxU] x [minV..maxV]`
+   * whose maximum depth exceeds `minDepthThreshold`.
+   *
+   * Returns:
+   *  - `0` when NO triangle can possibly occlude any point along the segment (instant O(1) visible!)
+   *  - `1..MAX_SEGMENT_CANDIDATES` when all candidate triangles fit in the flat L1 scratch buffer
+   *  - `-1` when a long spanning segment overlaps > MAX_SEGMENT_CANDIDATES triangles (fall back to `isOccluded`)
+   */
+  collectSegmentCandidates(
+    minU: number,
+    maxU: number,
+    minV: number,
+    maxV: number,
+    minDepthThreshold: number
+  ): number {
+    if (this.triCount === 0) return 0;
+
+    const bounds = this.nodeBounds;
+    // Root quick-reject: minD > rootMaxD or completely outside screen bounds
+    if (
+      bounds[4] <= minDepthThreshold ||
+      maxU < bounds[0] ||
+      minU > bounds[1] ||
+      maxV < bounds[2] ||
+      minV > bounds[3]
+    ) {
+      return 0;
+    }
+
+    const stack = this.queryStack;
+    const nodeLeft = this.nodeLeft;
+    const nodeRight = this.nodeRight;
+    const nodeCount = this.nodeCount;
+    const triData = this.triData;
+    const indices = this.triIndices;
+    const cands = this.candTris;
+
+    let candCount = 0;
+    let sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+      const nodeIdx = stack[--sp];
+      const count = nodeCount[nodeIdx];
+
+      if (count > 0) {
+        const start = nodeLeft[nodeIdx];
+        const end = start + count;
+        for (let i = start; i < end; i++) {
+          const tIdx = indices[i];
+          const base = tIdx * TRI_STRIDE;
+          if (triData[base + 15] <= minDepthThreshold) continue;
+          if (
+            maxU < triData[base + 10] ||
+            minU > triData[base + 11] ||
+            maxV < triData[base + 12] ||
+            minV > triData[base + 13]
+          ) {
+            continue;
+          }
+          if (candCount >= MAX_SEGMENT_CANDIDATES) {
+            return -1;
+          }
+          cands[candCount++] = base;
+        }
+      } else {
+        const leftIdx = nodeLeft[nodeIdx];
+        const rightIdx = nodeRight[nodeIdx];
+        const lOff = leftIdx * NODE_BOUNDS_STRIDE;
+        const rOff = rightIdx * NODE_BOUNDS_STRIDE;
+
+        if (
+          bounds[lOff + 4] > minDepthThreshold &&
+          maxU >= bounds[lOff] &&
+          minU <= bounds[lOff + 1] &&
+          maxV >= bounds[lOff + 2] &&
+          minV <= bounds[lOff + 3]
+        ) {
+          stack[sp++] = leftIdx;
+        }
+        if (
+          bounds[rOff + 4] > minDepthThreshold &&
+          maxU >= bounds[rOff] &&
+          minU <= bounds[rOff + 1] &&
+          maxV >= bounds[rOff + 2] &&
+          minV <= bounds[rOff + 3]
+        ) {
+          stack[sp++] = rightIdx;
+        }
+      }
+    }
+
+    return candCount;
+  }
+
+  /**
+   * Fast linear occlusion check against the `candCount` pre-gathered candidate triangle offsets.
+   */
+  isOccludedByCandidates(
+    u: number,
+    v: number,
+    depthThreshold: number,
+    candCount: number
+  ): boolean {
+    const triData = this.triData;
+    const cands = this.candTris;
+
+    for (let i = 0; i < candCount; i++) {
+      const base = cands[i];
+      const maxD = triData[base + 15];
+      if (maxD <= depthThreshold) continue;
+      if (
+        u < triData[base + 10] ||
+        u > triData[base + 11] ||
+        v < triData[base + 12] ||
+        v > triData[base + 13]
+      ) {
+        continue;
+      }
+
+      const u0 = triData[base];
+      const v0 = triData[base + 1];
+      const e0u = triData[base + 3];
+      const e0v = triData[base + 4];
+      const e1u = triData[base + 6];
+      const e1v = triData[base + 7];
+      const invDet = triData[base + 9];
+
+      const pu = u - u0;
+      const pv = v - v0;
+      const b1 = (pu * e1v - pv * e1u) * invDet;
+      if (b1 < -BARY_EPS || b1 > 1 + BARY_EPS) continue;
+      const b2 = (e0u * pv - e0v * pu) * invDet;
+      if (b2 < -BARY_EPS || b1 + b2 > 1 + BARY_EPS) continue;
+
+      let triDepth = triData[base + 2] + b1 * triData[base + 5] + b2 * triData[base + 8];
+      const minD = triData[base + 14];
+      if (triDepth > maxD) triDepth = maxD;
+      if (triDepth < minD) triDepth = minD;
+      if (triDepth > depthThreshold) {
+        return true;
+      }
+    }
+    return false;
+  }
 }
 
 function packTriangle(
@@ -671,8 +1150,9 @@ function classifySingleSegment(
 
 /**
  * Fast BVH-accelerated Hidden-Line Removal (HLR) classifier for orthographic (`top`, `front`, `right`)
- * and true isometric (`iso`) views. Splits B-Rep edges at exact visibility transitions and deduplicates
- * segments so visible geometry always beats coincident hidden geometry.
+ * and true isometric (`iso`) views. Splits B-Rep edges AND smooth curved-surface silhouette contours
+ * at exact visibility transitions, gathers per-segment 2D BVH candidate triangles once per edge
+ * instead of 48x, and caches projections by geometry fingerprint + view.
  */
 export function classifyProjectedEdgesHlr(
   parts: TessellatedPart[],
@@ -681,20 +1161,144 @@ export function classifyProjectedEdgesHlr(
   const t0 = performance.now();
   const safeParts = Array.isArray(parts) ? parts.filter(Boolean) : [];
 
+  const fp = computeHlrPartsFingerprint(safeParts);
+  const cacheKey = `${fp}|${view}`;
+  const cached = _hlrViewCache.get(cacheKey);
+  if (cached) {
+    _hlrViewCache.delete(cacheKey);
+    _hlrViewCache.set(cacheKey, cached);
+    return {
+      ...cached,
+      stats: {
+        ...cached.stats,
+        hlrMs: Math.max(0, performance.now() - t0),
+      },
+    };
+  }
+
   const diag = computeAssemblyDiag(safeParts);
   const eps = Math.max(1e-4, Math.min(diag * 0.02, Math.max(0.08, diag * 1e-4)));
   const stepMm = Math.max(0.45, Math.min(2.5, diag * 0.012));
   const minStubMm = Math.max(0.12, diag * 0.0012);
 
   const bvh = buildViewBvh(safeParts, view);
-  const testOccluded = (u: number, v: number, threshold: number): boolean =>
+  const fullOccluded = (u: number, v: number, threshold: number): boolean =>
     bvh.isOccluded(u, v, threshold);
 
   const visibleMap = new Map<string, ProjectedSegment2D>();
   const hiddenMap = new Map<string, ProjectedSegment2D>();
   const runsScratch: VisibilityRun[] = [];
 
+  const processSegment3D = (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number
+  ): void => {
+    if (
+      !Number.isFinite(ax) ||
+      !Number.isFinite(ay) ||
+      !Number.isFinite(az) ||
+      !Number.isFinite(bx) ||
+      !Number.isFinite(by) ||
+      !Number.isFinite(bz)
+    ) {
+      return;
+    }
+
+    const [u1, v1, d1] = projectPoint3D(ax, ay, az, view);
+    const [u2, v2, d2] = projectPoint3D(bx, by, bz, view);
+
+    const segLen = Math.hypot(u2 - u1, v2 - v1);
+    if (segLen < 0.005) return;
+
+    if (bvh.triCount === 0) {
+      const key = makeCanonicalSegmentKey(u1, v1, u2, v2);
+      if (key && !visibleMap.has(key)) {
+        visibleMap.set(key, { x1: u1, y1: v1, x2: u2, y2: v2 });
+      }
+      return;
+    }
+
+    // Gather candidate 2D BVH triangles ONCE per segment using segment 2D AABB + depth early-exit
+    const segMinU = u1 < u2 ? u1 : u2;
+    const segMaxU = u1 > u2 ? u1 : u2;
+    const segMinV = v1 < v2 ? v1 : v2;
+    const segMaxV = v1 > v2 ? v1 : v2;
+    const segMinDepthThreshold = (d1 < d2 ? d1 : d2) + eps;
+
+    const candCount = bvh.collectSegmentCandidates(
+      segMinU,
+      segMaxU,
+      segMinV,
+      segMaxV,
+      segMinDepthThreshold
+    );
+
+    if (candCount === 0) {
+      // Proven 100% unoccluded in a single BVH check!
+      const key = makeCanonicalSegmentKey(u1, v1, u2, v2);
+      if (key) {
+        if (!visibleMap.has(key)) {
+          visibleMap.set(key, { x1: u1, y1: v1, x2: u2, y2: v2 });
+        }
+        hiddenMap.delete(key);
+      }
+      return;
+    }
+
+    const segOccluded =
+      candCount > 0
+        ? (u: number, v: number, thr: number) => bvh.isOccludedByCandidates(u, v, thr, candCount)
+        : fullOccluded;
+
+    classifySingleSegment(
+      u1,
+      v1,
+      d1,
+      u2,
+      v2,
+      d2,
+      segLen,
+      stepMm,
+      Math.min(segLen * 0.12, minStubMm),
+      eps,
+      segOccluded,
+      runsScratch
+    );
+
+    const du = u2 - u1;
+    const dv = v2 - v1;
+
+    for (let r = 0; r < runsScratch.length; r++) {
+      const run = runsScratch[r];
+      const sx1 = u1 + du * run.t0;
+      const sy1 = v1 + dv * run.t0;
+      const sx2 = u1 + du * run.t1;
+      const sy2 = v1 + dv * run.t1;
+      const key = makeCanonicalSegmentKey(sx1, sy1, sx2, sy2);
+      if (!key) continue;
+
+      if (!run.hidden) {
+        if (!visibleMap.has(key)) {
+          visibleMap.set(key, { x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+        }
+        // Visible always beats hidden at identical 2D coordinates
+        hiddenMap.delete(key);
+      } else {
+        if (!visibleMap.has(key) && !hiddenMap.has(key)) {
+          hiddenMap.set(key, { x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+        }
+      }
+    }
+  };
+
+  const [vdx, vdy, vdz] = getViewDirection(view);
+
   for (const part of safeParts) {
+    // 1. Authored B-Rep sharp/feature edges
     const edges = Array.isArray(part.edges) ? part.edges : [];
     for (const edge of edges) {
       if (!edge || edge.edgeKind === 'seam' || !Array.isArray(edge.points) || edge.points.length < 6) {
@@ -703,78 +1307,36 @@ export function classifyProjectedEdgesHlr(
 
       const pts = edge.points;
       const pointCount = Math.floor(pts.length / 3);
-
       for (let i = 0; i < pointCount - 1; i++) {
-        const ax = pts[i * 3];
-        const ay = pts[i * 3 + 1];
-        const az = pts[i * 3 + 2];
-        const bx = pts[(i + 1) * 3];
-        const by = pts[(i + 1) * 3 + 1];
-        const bz = pts[(i + 1) * 3 + 2];
-
-        if (
-          !Number.isFinite(ax) ||
-          !Number.isFinite(ay) ||
-          !Number.isFinite(az) ||
-          !Number.isFinite(bx) ||
-          !Number.isFinite(by) ||
-          !Number.isFinite(bz)
-        ) {
-          continue;
-        }
-
-        const [u1, v1, d1] = projectPoint3D(ax, ay, az, view);
-        const [u2, v2, d2] = projectPoint3D(bx, by, bz, view);
-
-        const segLen = Math.hypot(u2 - u1, v2 - v1);
-        if (segLen < 0.005) continue;
-
-        if (bvh.triCount === 0) {
-          const key = makeCanonicalSegmentKey(u1, v1, u2, v2);
-          if (key && !visibleMap.has(key)) {
-            visibleMap.set(key, { x1: u1, y1: v1, x2: u2, y2: v2 });
-          }
-          continue;
-        }
-
-        classifySingleSegment(
-          u1,
-          v1,
-          d1,
-          u2,
-          v2,
-          d2,
-          segLen,
-          stepMm,
-          Math.min(segLen * 0.12, minStubMm),
-          eps,
-          testOccluded,
-          runsScratch
+        processSegment3D(
+          pts[i * 3],
+          pts[i * 3 + 1],
+          pts[i * 3 + 2],
+          pts[(i + 1) * 3],
+          pts[(i + 1) * 3 + 1],
+          pts[(i + 1) * 3 + 2]
         );
+      }
+    }
 
-        const du = u2 - u1;
-        const dv = v2 - v1;
-
-        for (let r = 0; r < runsScratch.length; r++) {
-          const run = runsScratch[r];
-          const sx1 = u1 + du * run.t0;
-          const sy1 = v1 + dv * run.t0;
-          const sx2 = u1 + du * run.t1;
-          const sy2 = v1 + dv * run.t1;
-          const key = makeCanonicalSegmentKey(sx1, sy1, sx2, sy2);
-          if (!key) continue;
-
-          if (!run.hidden) {
-            if (!visibleMap.has(key)) {
-              visibleMap.set(key, { x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
-            }
-            // Visible always beats hidden at identical 2D coordinates
-            hiddenMap.delete(key);
-          } else {
-            if (!visibleMap.has(key) && !hiddenMap.has(key)) {
-              hiddenMap.set(key, { x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
-            }
-          }
+    // 2. Smooth curved-surface silhouette contours (cylinders, spheres, tori, fillets)
+    const smoothTable = getOrBuildPartSmoothEdgeTable(part);
+    if (smoothTable.count > 0) {
+      const sCoords = smoothTable.coords;
+      const sNorms = smoothTable.normals;
+      for (let i = 0; i < smoothTable.count; i++) {
+        const o = i * 6;
+        const nd0 = sNorms[o] * vdx + sNorms[o + 1] * vdy + sNorms[o + 2] * vdz;
+        const nd1 = sNorms[o + 3] * vdx + sNorms[o + 4] * vdy + sNorms[o + 5] * vdz;
+        if ((nd0 >= 0) !== (nd1 >= 0)) {
+          processSegment3D(
+            sCoords[o],
+            sCoords[o + 1],
+            sCoords[o + 2],
+            sCoords[o + 3],
+            sCoords[o + 4],
+            sCoords[o + 5]
+          );
         }
       }
     }
@@ -808,7 +1370,7 @@ export function classifyProjectedEdgesHlr(
   const hasGeom = Number.isFinite(minX) && Number.isFinite(minY);
   const hlrMs = Math.max(0, performance.now() - t0);
 
-  return {
+  const result: HlrProjectionResult = {
     view,
     visible,
     hidden,
@@ -825,6 +1387,13 @@ export function classifyProjectedEdgesHlr(
       hlrMs,
     },
   };
+
+  _hlrViewCache.set(cacheKey, result);
+  if (_hlrViewCache.size > HLR_CACHE_LIMIT) {
+    const oldest = _hlrViewCache.keys().next().value;
+    if (oldest !== undefined) _hlrViewCache.delete(oldest);
+  }
+  return result;
 }
 
 // ============================================================================
@@ -847,10 +1416,11 @@ function getSectionFrame(axis: SectionAxis): SectionCoordFrame {
         project: (x, y, z) => [x, z, -y],
       };
     case 'X':
-      // Side Section A-A: cut at X = cutCoord, view looking toward +X (u = y, v = z, depth = -x)
+      // Side Section A-A: cut at X = cutCoord, view looking toward +X with +Z up.
+      // Right-hand ISO/ASME sight-arrow frame: (+X) × (+Z) = (0, -1, 0) => u = -y, v = z, depth = -x
       return {
         coord: (x, _y, _z) => x,
-        project: (x, y, z) => [y, z, -x],
+        project: (x, y, z) => [-y, z, -x],
       };
     case 'Z':
       // Plan Section A-A: cut at Z = cutCoord, view looking toward +Z (u = x, v = y, depth = -z)
@@ -1034,6 +1604,22 @@ export function slicePartsForSectionView(
       : hasAxisBounds
         ? 0.5 * (minAxis + maxAxis)
         : 0;
+
+  const fp = computeHlrPartsFingerprint(safeParts);
+  const hatchKey =
+    typeof options.hatchSpacingMm === 'number' && Number.isFinite(options.hatchSpacingMm)
+      ? options.hatchSpacingMm.toFixed(4)
+      : 'auto';
+  const sectionCacheKey = `${fp}|${axis}|${cutCoord.toFixed(4)}|${hatchKey}`;
+  const cachedSlice = _sectionSliceCache.get(sectionCacheKey);
+  if (cachedSlice) {
+    _sectionSliceCache.delete(sectionCacheKey);
+    _sectionSliceCache.set(sectionCacheKey, cachedSlice);
+    return {
+      ...cachedSlice,
+      sliceMs: Math.max(0, performance.now() - t0),
+    };
+  }
 
   // 2. Slice every part's triangles against `coord = cutCoord` and collect back-half triangles
   let totalSourceTris = 0;
@@ -1385,6 +1971,42 @@ export function slicePartsForSectionView(
         const segLen = Math.hypot(u2 - u1, v2 - v1);
         if (segLen < 0.005) continue;
 
+        const segMinU = u1 < u2 ? u1 : u2;
+        const segMaxU = u1 > u2 ? u1 : u2;
+        const segMinV = v1 < v2 ? v1 : v2;
+        const segMaxV = v1 > v2 ? v1 : v2;
+        const segMinDepthThreshold = (d1 < d2 ? d1 : d2) + eps;
+        const cutCanOcclude = cutPlaneDepth > segMinDepthThreshold && cutRegions.length > 0;
+        const candCount = backBvh.collectSegmentCandidates(
+          segMinU,
+          segMaxU,
+          segMinV,
+          segMaxV,
+          segMinDepthThreshold
+        );
+
+        if (candCount === 0 && !cutCanOcclude) {
+          const key = makeCanonicalSegmentKey(u1, v1, u2, v2);
+          if (key && !allCutOutlineKeys.has(key) && !backgroundMap.has(key)) {
+            backgroundMap.set(key, { x1: u1, y1: v1, x2: u2, y2: v2 });
+          }
+          continue;
+        }
+
+        const segBackOccluded =
+          candCount >= 0
+            ? (u: number, v: number, depthThreshold: number): boolean => {
+                if (
+                  cutCanOcclude &&
+                  cutPlaneDepth > depthThreshold &&
+                  isPointInsideCutRegions(u, v, cutRegions)
+                ) {
+                  return true;
+                }
+                return candCount > 0 && backBvh.isOccludedByCandidates(u, v, depthThreshold, candCount);
+              }
+            : testBackOccluded;
+
         classifySingleSegment(
           u1,
           v1,
@@ -1396,7 +2018,7 @@ export function slicePartsForSectionView(
           stepMm,
           Math.min(segLen * 0.12, minStubMm),
           eps,
-          testBackOccluded,
+          segBackOccluded,
           runsScratch
         );
 
@@ -1448,7 +2070,7 @@ export function slicePartsForSectionView(
   const hasGeom = Number.isFinite(minX) && Number.isFinite(minY);
   const sliceMs = Math.max(0, performance.now() - t0);
 
-  return {
+  const sliceResult: SectionSliceResult = {
     axis,
     cutCoord,
     parts: partSlices,
@@ -1463,4 +2085,11 @@ export function slicePartsForSectionView(
     height: hasGeom ? maxY - minY : 0,
     sliceMs,
   };
+
+  _sectionSliceCache.set(sectionCacheKey, sliceResult);
+  if (_sectionSliceCache.size > SECTION_CACHE_LIMIT) {
+    const oldest = _sectionSliceCache.keys().next().value;
+    if (oldest !== undefined) _sectionSliceCache.delete(oldest);
+  }
+  return sliceResult;
 }

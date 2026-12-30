@@ -4,6 +4,7 @@ import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import type { EdgeMeta, FaceMeta, TessellatedPart } from '../kernel/types';
 import { resolveMaterialSpec } from '../analysis/materials';
+import { getOrBuildTriangleBvh, type TriangleBvh } from '../analysis/wallThickness';
 import type {
   CameraPreset,
   DisplayMode,
@@ -32,6 +33,10 @@ export interface PartRenderRecord {
   group: THREE.Group;
   mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial>;
   edges: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> | null;
+  /** Lazily-built BVH for O(log T) raycasting and edge-occlusion checks */
+  bvh?: TriangleBvh;
+  /** Cached local-space AABB for fast world-AABB & screen-space picking culls */
+  localBox?: THREE.Box3;
 }
 
 export interface StudioRig {
@@ -463,6 +468,163 @@ export function buildPartEdgesGeometry(part: TessellatedPart): THREE.BufferGeome
   return geometry;
 }
 
+export type EdgeMaterialKind = DisplayMode | 'sharp' | 'smooth' | 'deformed';
+
+const _unclippedEdgeMatPool = new Map<string, THREE.LineBasicMaterial>();
+const _clippedEdgeMatPool = new WeakMap<THREE.Plane, Map<string, THREE.LineBasicMaterial>>();
+
+function normalizeEdgeMaterialKey(mode: EdgeMaterialKind): 'sharp' | 'smooth' | 'wireframe' | 'xray' | 'deformed' {
+  if (mode === 'wireframe' || mode === 'xray' || mode === 'smooth' || mode === 'deformed') {
+    return mode;
+  }
+  return 'sharp';
+}
+
+function buildPooledEdgeMaterial(
+  key: 'sharp' | 'smooth' | 'wireframe' | 'xray' | 'deformed',
+  clippingPlanes: THREE.Plane[]
+): THREE.LineBasicMaterial {
+  let mat: THREE.LineBasicMaterial;
+  if (key === 'wireframe') {
+    mat = new THREE.LineBasicMaterial({
+      color: 0x93c5fd,
+      transparent: true,
+      opacity: 0.92,
+      clippingPlanes,
+    });
+  } else if (key === 'xray') {
+    mat = new THREE.LineBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.58,
+      depthWrite: false,
+      clippingPlanes,
+    });
+  } else if (key === 'smooth') {
+    mat = new THREE.LineBasicMaterial({
+      color: 0x475569,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+      clippingPlanes,
+    });
+  } else if (key === 'deformed') {
+    mat = new THREE.LineBasicMaterial({
+      color: 0x0b1019,
+      transparent: true,
+      opacity: 0.25,
+      depthWrite: false,
+      clippingPlanes,
+    });
+  } else {
+    mat = new THREE.LineBasicMaterial({
+      color: 0x0b1019,
+      transparent: true,
+      opacity: 0.88,
+      clippingPlanes,
+    });
+  }
+  mat.userData.pooled = true;
+  return mat;
+}
+
+/**
+ * Configures a MeshPhysicalMaterial in place for a part's engineering material specification,
+ * active DisplayMode, and section clipping planes without recreating GPU shader programs unnecessarily.
+ */
+function configurePartMaterialInPlace(
+  mat: THREE.MeshPhysicalMaterial,
+  part: TessellatedPart,
+  mode: DisplayMode,
+  clippingPlanes: THREE.Plane[],
+  preserveVertexColors = false
+): void {
+  const spec = resolveMaterialSpec(part.material);
+  const rawOpacity = Number.isFinite(part.opacity)
+    ? THREE.MathUtils.clamp(part.opacity, 0.05, 1)
+    : 1;
+  const effectiveOpacity = spec
+    ? THREE.MathUtils.clamp(Math.min(rawOpacity, spec.pbr.opacity), 0.05, 1)
+    : rawOpacity;
+
+  const prevTransparent = mat.transparent;
+  const prevVertexColors = mat.vertexColors;
+  const prevClipCount = mat.clippingPlanes ? mat.clippingPlanes.length : 0;
+  const prevClipShadows = mat.clipShadows;
+
+  mat.side = THREE.DoubleSide;
+  mat.polygonOffset = true;
+  mat.clippingPlanes = clippingPlanes;
+
+  if (mode === 'wireframe') {
+    mat.color.set(part.color || spec?.pbr.colorHex || '#64748b');
+    mat.roughness = 0.45;
+    mat.metalness = 0.1;
+    mat.clearcoat = 0;
+    mat.clearcoatRoughness = 1;
+    mat.envMapIntensity = 0.4;
+    mat.reflectivity = 0.5;
+    mat.ior = 1.5;
+    mat.transparent = true;
+    mat.opacity = 0.12;
+    mat.depthWrite = false;
+    mat.polygonOffsetFactor = 1.5;
+    mat.polygonOffsetUnits = 1.5;
+    mat.clipShadows = false;
+  } else if (mode === 'xray') {
+    mat.color.set(part.color || spec?.pbr.colorHex || '#64748b');
+    mat.roughness = 0.28;
+    mat.metalness = 0.12;
+    mat.clearcoat = spec ? spec.pbr.clearcoat * 0.4 : 0.08;
+    mat.clearcoatRoughness = 0.25;
+    mat.envMapIntensity = 0.75;
+    mat.reflectivity = 0.5;
+    mat.ior = 1.5;
+    mat.transparent = true;
+    mat.opacity = Math.min(0.32, effectiveOpacity);
+    mat.depthWrite = false;
+    mat.polygonOffsetFactor = 1.2;
+    mat.polygonOffsetUnits = 1.2;
+    mat.clipShadows = false;
+  } else {
+    const isTranslucent = effectiveOpacity < 0.99;
+    const isGlass = spec?.category === 'glass';
+    mat.color.set(part.color || spec?.pbr.colorHex || '#64748b');
+    mat.metalness = spec ? spec.pbr.metalness : 0.15;
+    mat.roughness = spec ? spec.pbr.roughness : 0.38;
+    mat.clearcoat = spec ? spec.pbr.clearcoat : 0.08;
+    mat.clearcoatRoughness = spec ? spec.pbr.clearcoatRoughness : 0.35;
+    mat.envMapIntensity = spec ? spec.pbr.envMapIntensity : 0.95;
+    mat.reflectivity = isGlass ? 0.95 : 0.5;
+    mat.ior = isGlass ? 1.49 : 1.5;
+    mat.transparent = isTranslucent;
+    mat.opacity = effectiveOpacity;
+    mat.depthWrite = !isTranslucent;
+    mat.polygonOffsetFactor = 1.2;
+    mat.polygonOffsetUnits = 1.5;
+    mat.clipShadows = true;
+  }
+
+  if (preserveVertexColors) {
+    mat.vertexColors = true;
+    mat.color.setHex(0xffffff);
+    mat.roughness = 0.44;
+    mat.metalness = 0.06;
+    mat.clearcoat = 0.05;
+  } else {
+    mat.vertexColors = false;
+  }
+
+  if (
+    prevTransparent !== mat.transparent ||
+    prevVertexColors !== mat.vertexColors ||
+    prevClipCount !== clippingPlanes.length ||
+    prevClipShadows !== mat.clipShadows
+  ) {
+    mat.needsUpdate = true;
+  }
+}
+
 /**
  * Creates a KeyShot-grade PBR MeshPhysicalMaterial configured for the part's engineering
  * material specification (when assigned), active DisplayMode, and section clipping plane.
@@ -472,150 +634,85 @@ export function createPartMaterial(
   mode: DisplayMode,
   clippingPlanes: THREE.Plane[]
 ): THREE.MeshPhysicalMaterial {
-  const spec = resolveMaterialSpec(part.material);
-  const baseColor = new THREE.Color(part.color || spec?.pbr.colorHex || '#64748b');
-  const rawOpacity = Number.isFinite(part.opacity)
-    ? THREE.MathUtils.clamp(part.opacity, 0.05, 1)
-    : 1;
-  const effectiveOpacity = spec
-    ? THREE.MathUtils.clamp(Math.min(rawOpacity, spec.pbr.opacity), 0.05, 1)
-    : rawOpacity;
-
-  if (mode === 'wireframe') {
-    return new THREE.MeshPhysicalMaterial({
-      color: baseColor,
-      roughness: 0.45,
-      metalness: 0.1,
-      clearcoat: 0,
-      clearcoatRoughness: 1,
-      envMapIntensity: 0.4,
-      transparent: true,
-      opacity: 0.12,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1.5,
-      polygonOffsetUnits: 1.5,
-      clippingPlanes,
-      clipShadows: false,
-    });
-  }
-
-  if (mode === 'xray') {
-    return new THREE.MeshPhysicalMaterial({
-      color: baseColor,
-      roughness: 0.28,
-      metalness: 0.12,
-      clearcoat: spec ? spec.pbr.clearcoat * 0.4 : 0.08,
-      clearcoatRoughness: 0.25,
-      envMapIntensity: 0.75,
-      transparent: true,
-      opacity: Math.min(0.32, effectiveOpacity),
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1.2,
-      polygonOffsetUnits: 1.2,
-      clippingPlanes,
-      clipShadows: false,
-    });
-  }
-
-  const isTranslucent = effectiveOpacity < 0.99;
-  const isGlass = spec?.category === 'glass';
-
-  return new THREE.MeshPhysicalMaterial({
-    color: baseColor,
-    metalness: spec ? spec.pbr.metalness : 0.15,
-    roughness: spec ? spec.pbr.roughness : 0.38,
-    clearcoat: spec ? spec.pbr.clearcoat : 0.08,
-    clearcoatRoughness: spec ? spec.pbr.clearcoatRoughness : 0.35,
-    envMapIntensity: spec ? spec.pbr.envMapIntensity : 0.95,
-    reflectivity: isGlass ? 0.95 : 0.5,
-    ior: isGlass ? 1.49 : 1.5,
-    transparent: isTranslucent,
-    opacity: effectiveOpacity,
-    depthWrite: !isTranslucent,
-    side: THREE.DoubleSide,
-    polygonOffset: true,
-    polygonOffsetFactor: 1.2,
-    polygonOffsetUnits: 1.5,
-    clippingPlanes,
-    clipShadows: true,
-  });
+  const mat = new THREE.MeshPhysicalMaterial();
+  configurePartMaterialInPlace(mat, part, mode, clippingPlanes, false);
+  return mat;
 }
 
 /**
- * Creates the B-Rep edge line material for the active DisplayMode.
+ * Returns a shared pooled B-Rep edge line material (`userData.pooled = true`) for the active
+ * DisplayMode / edge kind and clipping plane, avoiding dozens of duplicate LineBasicMaterials.
  */
 export function createPartEdgeMaterial(
-  mode: DisplayMode,
+  mode: EdgeMaterialKind,
   clippingPlanes: THREE.Plane[]
 ): THREE.LineBasicMaterial {
-  if (mode === 'wireframe') {
-    return new THREE.LineBasicMaterial({
-      color: 0x93c5fd,
-      transparent: true,
-      opacity: 0.92,
-      clippingPlanes,
-    });
+  const key = normalizeEdgeMaterialKey(mode);
+  if (clippingPlanes.length === 0) {
+    let pooled = _unclippedEdgeMatPool.get(key);
+    if (!pooled) {
+      pooled = buildPooledEdgeMaterial(key, []);
+      _unclippedEdgeMatPool.set(key, pooled);
+    }
+    return pooled;
   }
 
-  if (mode === 'xray') {
-    return new THREE.LineBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.58,
-      depthWrite: false,
-      clippingPlanes,
-    });
+  if (clippingPlanes.length === 1) {
+    const plane = clippingPlanes[0];
+    let planeMap = _clippedEdgeMatPool.get(plane);
+    if (!planeMap) {
+      planeMap = new Map<string, THREE.LineBasicMaterial>();
+      _clippedEdgeMatPool.set(plane, planeMap);
+    }
+    let pooled = planeMap.get(key);
+    if (!pooled) {
+      pooled = buildPooledEdgeMaterial(key, [plane]);
+      planeMap.set(key, pooled);
+    }
+    return pooled;
   }
 
-  return new THREE.LineBasicMaterial({
-    color: 0x0b1019,
-    transparent: true,
-    opacity: 0.88,
-    clippingPlanes,
-  });
+  // Fallback for multi-plane custom clipping (rare)
+  const mat = buildPooledEdgeMaterial(key, clippingPlanes);
+  mat.userData.pooled = false;
+  return mat;
 }
 
 /**
  * Updates an existing part record's materials in-place when display mode or clipping changes,
- * preserving physical PBR properties cleanly when returning to shaded modes.
+ * preserving physical PBR properties cleanly and reusing pooled edge materials with zero churn.
  */
 export function applyDisplayModeToPart(
   record: PartRenderRecord,
   mode: DisplayMode,
   clippingPlanes: THREE.Plane[]
 ): void {
+  const mat = record.mesh.material;
   const hadVertexColors =
-    record.mesh.material.vertexColors &&
-    Boolean(record.mesh.geometry.getAttribute('color'));
-  const newMat = createPartMaterial(record.part, mode, clippingPlanes);
-  if (hadVertexColors) {
-    newMat.vertexColors = true;
-    newMat.color.setHex(0xffffff);
-    newMat.roughness = 0.44;
-    newMat.metalness = 0.06;
-    newMat.clearcoat = 0.05;
-  }
-  record.mesh.material.dispose();
-  record.mesh.material = newMat;
+    mat.vertexColors && Boolean(record.mesh.geometry.getAttribute('color'));
+
+  configurePartMaterialInPlace(mat, record.part, mode, clippingPlanes, hadVertexColors);
 
   const castsShadow = mode === 'shaded-edges' || mode === 'shaded';
-  record.mesh.castShadow = castsShadow && newMat.opacity > 0.5;
+  record.mesh.castShadow = castsShadow && mat.opacity > 0.5;
   record.mesh.receiveShadow = castsShadow;
 
   if (record.edges) {
-    const newEdgeMat = createPartEdgeMaterial(mode, clippingPlanes);
-    record.edges.material.dispose();
-    record.edges.material = newEdgeMat;
+    const edgeKind: EdgeMaterialKind = record.mesh.userData.isDeformed ? 'deformed' : mode;
+    const nextEdgeMat = createPartEdgeMaterial(edgeKind, clippingPlanes);
+    if (record.edges.material !== nextEdgeMat) {
+      if (!record.edges.material.userData?.pooled) {
+        record.edges.material.dispose();
+      }
+      record.edges.material = nextEdgeMat;
+    }
     record.edges.visible = mode !== 'shaded';
   }
 }
 
 /**
  * Builds a zero-z-fighting luminous overlay mesh for all triangles belonging to a specific B-Rep Face.
+ * Uses `face.triStart` and `face.triCount` directly when available (O(face.triCount) instead of scanning the entire solid).
  */
 export function buildFaceHighlightMesh(
   part: TessellatedPart,
@@ -626,20 +723,34 @@ export function buildFaceHighlightMesh(
 ): THREE.Mesh | null {
   const triCountTotal = Math.floor(part.indices.length / 3);
   const matchingTris: number[] = [];
+  const hasFaceIds = part.triangleFaceIds.length === triCountTotal;
 
-  if (part.triangleFaceIds.length === triCountTotal) {
+  if (face.triCount > 0) {
+    const start = Math.max(0, face.triStart ?? 0);
+    const end = Math.min(triCountTotal, start + face.triCount);
+    for (let t = start; t < end; t++) {
+      if (!hasFaceIds || part.triangleFaceIds[t] === face.index) {
+        matchingTris.push(t);
+      }
+    }
+    // Defensive fallback if triangleFaceIds did not match within [start, end)
+    if (matchingTris.length === 0 && hasFaceIds) {
+      for (let t = 0; t < triCountTotal; t++) {
+        if (part.triangleFaceIds[t] === face.index) {
+          matchingTris.push(t);
+        }
+      }
+    }
+    if (matchingTris.length === 0) {
+      for (let t = start; t < end; t++) {
+        matchingTris.push(t);
+      }
+    }
+  } else if (hasFaceIds) {
     for (let t = 0; t < triCountTotal; t++) {
       if (part.triangleFaceIds[t] === face.index) {
         matchingTris.push(t);
       }
-    }
-  }
-
-  // Fallback to face.triStart / face.triCount if triangleFaceIds had no match
-  if (matchingTris.length === 0 && face.triCount > 0) {
-    const end = Math.min(triCountTotal, face.triStart + face.triCount);
-    for (let t = Math.max(0, face.triStart); t < end; t++) {
-      matchingTris.push(t);
     }
   }
 
@@ -989,7 +1100,7 @@ function clipSegmentAgainstPlane(
  * Projects a 3D segment (a, b) into viewport pixel coordinates, safely clipping against camera near plane
  * for both PerspectiveCamera and OrthographicCamera.
  */
-function projectSegmentToScreen(
+export function projectSegmentToScreen(
   a: THREE.Vector3,
   b: THREE.Vector3,
   camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
@@ -1025,7 +1136,7 @@ function projectSegmentToScreen(
 /**
  * Returns closest point on 3D segment [a, b] to ray, and squared distance in 2D pixels from pointer.
  */
-function distanceSqPointToSegment2D(
+export function distanceSqPointToSegment2D(
   px: number,
   py: number,
   ax: number,
@@ -1063,6 +1174,258 @@ const _occOrigin = new THREE.Vector3();
 const _camForward = new THREE.Vector3();
 const _raycaster = new THREE.Raycaster();
 const _occRaycaster = new THREE.Raycaster();
+const _occRay = new THREE.Ray();
+const _occBoxHit = new THREE.Vector3();
+const _invWorldMat = new THREE.Matrix4();
+const _viewWorldMat = new THREE.Matrix4();
+const _localRayOrigin = new THREE.Vector3();
+const _localRayEnd = new THREE.Vector3();
+const _localRayDir = new THREE.Vector3();
+const _cornerVec = new THREE.Vector3();
+const _clipRange: [number, number] = [0, Infinity];
+
+const _bvhByPart = new WeakMap<TessellatedPart, TriangleBvh>();
+const _edgeLocalBboxCache = new WeakMap<EdgeMeta, Float32Array>();
+
+function isIdentityMatrix4(m: THREE.Matrix4): boolean {
+  const e = m.elements;
+  return (
+    e[12] === 0 && e[13] === 0 && e[14] === 0 &&
+    e[0] === 1 && e[5] === 1 && e[10] === 1 && e[15] === 1 &&
+    e[1] === 0 && e[2] === 0 && e[3] === 0 &&
+    e[4] === 0 && e[6] === 0 && e[7] === 0 &&
+    e[8] === 0 && e[9] === 0 && e[11] === 0
+  );
+}
+
+function getPartLocalBox(record: PartRenderRecord): THREE.Box3 {
+  if (record.mesh.userData.isDeformed) {
+    const geo = record.mesh.geometry;
+    geo.computeBoundingBox();
+    if (geo.boundingBox) {
+      return geo.boundingBox;
+    }
+  }
+  if (record.localBox) return record.localBox;
+  const box = new THREE.Box3();
+  const b = record.part.bbox;
+  if (
+    b &&
+    Number.isFinite(b.min[0]) && Number.isFinite(b.min[1]) && Number.isFinite(b.min[2]) &&
+    Number.isFinite(b.max[0]) && Number.isFinite(b.max[1]) && Number.isFinite(b.max[2])
+  ) {
+    box.min.set(b.min[0], b.min[1], b.min[2]);
+    box.max.set(b.max[0], b.max[1], b.max[2]);
+  } else {
+    const geo = record.mesh.geometry;
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    if (geo.boundingBox) {
+      box.copy(geo.boundingBox);
+    }
+  }
+  record.localBox = box;
+  return box;
+}
+
+function getPartBvh(record: PartRenderRecord): TriangleBvh {
+  if (record.bvh) return record.bvh;
+  let bvh = _bvhByPart.get(record.part);
+  if (!bvh) {
+    bvh = getOrBuildTriangleBvh(record.part);
+    _bvhByPart.set(record.part, bvh);
+  }
+  record.bvh = bvh;
+  return bvh;
+}
+
+function getEdgeLocalBbox(edge: EdgeMeta): Float32Array | null {
+  let cached = _edgeLocalBboxCache.get(edge);
+  if (cached) return cached;
+  const pts = edge.points;
+  const vertCount = Math.floor(pts.length / 3);
+  if (vertCount < 2) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3;
+    const x = pts[o];
+    const y = pts[o + 1];
+    const z = pts[o + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  cached = new Float32Array([minX, minY, minZ, maxX, maxY, maxZ]);
+  _edgeLocalBboxCache.set(edge, cached);
+  return cached;
+}
+
+/**
+ * Tests whether a local-space 3D AABB `[minX..maxZ]` transformed by `viewWorldMat`
+ * (`camera.matrixWorldInverse * object.matrixWorld`) projects to a 2D NDC bounding box
+ * that overlaps `[ndcX ± marginNdcX, ndcY ± marginNdcY]`.
+ * Conservatively returns `true` if a perspective box straddles the near clipping plane.
+ */
+function localAabbOverlapsPointerNdc(
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+  viewWorldMat: THREE.Matrix4,
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+  isOrtho: boolean,
+  ndcX: number,
+  ndcY: number,
+  marginNdcX: number,
+  marginNdcY: number
+): boolean {
+  const nearZ = isOrtho ? -camera.near : -(camera.near + 0.01);
+  const farZ = -camera.far;
+  const projMat = camera.projectionMatrix;
+
+  let projMinX = Infinity;
+  let projMaxX = -Infinity;
+  let projMinY = Infinity;
+  let projMaxY = -Infinity;
+  let behindNearCount = 0;
+  let beyondFarCount = 0;
+
+  for (let i = 0; i < 8; i++) {
+    _cornerVec.set(
+      (i & 1) ? maxX : minX,
+      (i & 2) ? maxY : minY,
+      (i & 4) ? maxZ : minZ
+    );
+    _cornerVec.applyMatrix4(viewWorldMat);
+
+    if (_cornerVec.z > nearZ) {
+      behindNearCount++;
+      if (!isOrtho) continue;
+    }
+    if (isOrtho && _cornerVec.z < farZ) {
+      beyondFarCount++;
+    }
+
+    _cornerVec.applyMatrix4(projMat);
+    if (_cornerVec.x < projMinX) projMinX = _cornerVec.x;
+    if (_cornerVec.x > projMaxX) projMaxX = _cornerVec.x;
+    if (_cornerVec.y < projMinY) projMinY = _cornerVec.y;
+    if (_cornerVec.y > projMaxY) projMaxY = _cornerVec.y;
+  }
+
+  if (behindNearCount === 8) return false;
+  if (isOrtho && beyondFarCount === 8) return false;
+  if (!isOrtho && behindNearCount > 0) return true;
+
+  return !(
+    projMaxX < ndcX - marginNdcX ||
+    projMinX > ndcX + marginNdcX ||
+    projMaxY < ndcY - marginNdcY ||
+    projMinY > ndcY + marginNdcY
+  );
+}
+
+/**
+ * Clamps ray interval `[tMin, tMax]` to the kept half-space of `clipPlane`
+ * (`distanceToPoint(P) >= -1e-3`). Returns `false` if completely clipped away.
+ */
+function clipRayInterval(
+  origin: THREE.Vector3,
+  dir: THREE.Vector3,
+  clipPlane: THREE.Plane | null,
+  tMin: number,
+  tMax: number,
+  outRange: [number, number]
+): boolean {
+  let lo = tMin;
+  let hi = tMax;
+  if (clipPlane) {
+    const eps = 1e-3;
+    const d0 = clipPlane.distanceToPoint(origin);
+    const nd = clipPlane.normal.dot(dir);
+    if (Math.abs(nd) < 1e-12) {
+      if (d0 < -eps) return false;
+    } else {
+      const tPlane = (-eps - d0) / nd;
+      if (nd > 0) {
+        if (tPlane > lo) lo = tPlane;
+      } else {
+        if (tPlane < hi) hi = tPlane;
+      }
+    }
+  }
+  if (lo > hi) return false;
+  outRange[0] = lo;
+  outRange[1] = hi;
+  return true;
+}
+
+/**
+ * O(log T) BVH raycast against a part in world space, honoring non-identity `matrixWorld`
+ * and optional section `clipPlane`. Returns closest valid hit distance or `Infinity`.
+ */
+function raycastPartBvhWorld(
+  record: PartRenderRecord,
+  isIdentity: boolean,
+  worldOrigin: THREE.Vector3,
+  worldDir: THREE.Vector3,
+  tMinWorld: number,
+  tMaxWorld: number,
+  clipPlane: THREE.Plane | null
+): number {
+  if (!clipRayInterval(worldOrigin, worldDir, clipPlane, tMinWorld, tMaxWorld, _clipRange)) {
+    return Infinity;
+  }
+  const bvh = getPartBvh(record);
+  if (bvh.triCount === 0) return Infinity;
+
+  if (isIdentity) {
+    const tLo = _clipRange[0] > 0 ? _clipRange[0] - 1e-5 : -1e-6;
+    const hit = bvh.raycastWall(
+      worldOrigin.x,
+      worldOrigin.y,
+      worldOrigin.z,
+      worldDir.x,
+      worldDir.y,
+      worldDir.z,
+      tLo,
+      _clipRange[1]
+    );
+    return hit.anyT;
+  }
+
+  _invWorldMat.copy(record.mesh.matrixWorld).invert();
+  _localRayOrigin.copy(worldOrigin).applyMatrix4(_invWorldMat);
+  _localRayEnd.copy(worldOrigin).add(worldDir).applyMatrix4(_invWorldMat);
+  _localRayDir.copy(_localRayEnd).sub(_localRayOrigin);
+  const dirScale = _localRayDir.length();
+  if (dirScale < 1e-12) return Infinity;
+  _localRayDir.divideScalar(dirScale);
+
+  const tLoLocal = _clipRange[0] > 0 ? _clipRange[0] * dirScale - 1e-5 : -1e-6;
+  const tHiLocal = Number.isFinite(_clipRange[1]) ? _clipRange[1] * dirScale : Infinity;
+
+  const hit = bvh.raycastWall(
+    _localRayOrigin.x,
+    _localRayOrigin.y,
+    _localRayOrigin.z,
+    _localRayDir.x,
+    _localRayDir.y,
+    _localRayDir.z,
+    tLoLocal,
+    tHiLocal
+  );
+  return hit.anyT < Infinity ? hit.anyT / dirScale : Infinity;
+}
 
 export interface PickParams {
   ndc: THREE.Vector2;
@@ -1073,13 +1436,19 @@ export interface PickParams {
   displayMode: DisplayMode;
   clipPlane: THREE.Plane | null;
   edgeThresholdPx?: number;
+  /** Allow picking smooth G1 tangent edges (e.g. cylinder/fillet boundaries in Measure mode) */
+  includeSmoothEdges?: boolean;
+  /** Alias for includeSmoothEdges when invoked from Measure mode */
+  measureMode?: boolean;
 }
 
 /**
- * Performs CAD-grade bidirectional picking in both Perspective and Orthographic projection:
- * 0. Automatically skips GPU-hidden parts (`!record.group.visible`).
- * 1. Edge picking priority within ~9px screen distance, with exact ray-occlusion testing so hidden back edges are ignored.
- * 2. Face picking fallback via mesh triangle -> part.triangleFaceIds[faceIndex] -> FaceMeta.
+ * Performs BVH-accelerated, world-matrix-accurate CAD bidirectional picking in both Perspective
+ * and Orthographic projection:
+ * 0. Skips GPU-hidden parts (`!record.group.visible`) and applies fast world-AABB & 2D screen-space culls.
+ * 1. Edge picking priority within ~9px screen distance (transforming edges by `group.matrixWorld`),
+ *    with O(log T) BVH ray-occlusion testing so hidden back edges are ignored.
+ * 2. Face picking fallback via BVH-pruned closest mesh hit -> `part.triangleFaceIds[faceIndex]` -> `FaceMeta`.
  */
 export function pickEntityAtPointer(params: PickParams): SelectionTarget | null {
   const {
@@ -1091,10 +1460,42 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
     displayMode,
     clipPlane,
     edgeThresholdPx = 9,
+    includeSmoothEdges = false,
+    measureMode = false,
   } = params;
 
-  const visibleRecords = partRecords.filter((r) => r.group.visible && r.mesh.visible);
-  if (visibleRecords.length === 0 || viewportSize.width <= 0 || viewportSize.height <= 0) {
+  if (partRecords.length === 0 || viewportSize.width <= 0 || viewportSize.height <= 0) {
+    return null;
+  }
+
+  interface PreparedRecord {
+    record: PartRenderRecord;
+    localBox: THREE.Box3;
+    worldBox: THREE.Box3;
+    isIdentity: boolean;
+    isDeformed: boolean;
+  }
+
+  const preparedRecords: PreparedRecord[] = [];
+  for (let i = 0; i < partRecords.length; i++) {
+    const r = partRecords[i];
+    if (!r.group.visible || !r.mesh.visible) continue;
+    r.group.updateMatrixWorld(false);
+    const localBox = getPartLocalBox(r);
+    const isIdentity = isIdentityMatrix4(r.group.matrixWorld) && isIdentityMatrix4(r.mesh.matrixWorld);
+    const worldBox = isIdentity
+      ? localBox
+      : new THREE.Box3().copy(localBox).applyMatrix4(r.mesh.matrixWorld);
+    preparedRecords.push({
+      record: r,
+      localBox,
+      worldBox,
+      isIdentity,
+      isDeformed: Boolean(r.mesh.userData.isDeformed),
+    });
+  }
+
+  if (preparedRecords.length === 0) {
     return null;
   }
 
@@ -1102,28 +1503,85 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
   camera.updateMatrixWorld();
   _camForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
 
-  const meshes = visibleRecords.map((r) => r.mesh);
-  const meshToPart = new Map<THREE.Object3D, TessellatedPart>();
-  for (const r of visibleRecords) {
-    meshToPart.set(r.mesh, r.part);
-  }
-
-  // Step 1: Raycast against all visible part meshes
+  // Step 1: Ray-AABB + BVH-accelerated Mesh Picking (resolves only the single winning part in Three.js)
+  _raycaster.near = 0;
+  _raycaster.far = Infinity;
   _raycaster.setFromCamera(ndc, camera);
   if (isOrtho) {
     // Shift ray origin to the ortho near plane so geometry behind camera.position but inside frustum is still pickable
     _raycaster.ray.origin.addScaledVector(_raycaster.ray.direction, camera.near);
   }
-  const rawHits = _raycaster.intersectObjects(meshes, false);
-  const validHits = clipPlane
-    ? rawHits.filter((h) => clipPlane.distanceToPoint(h.point) >= -1e-3)
-    : rawHits;
 
-  const closestMeshHit = validHits.length > 0 ? validHits[0] : null;
+  interface MeshRayCandidate {
+    prep: PreparedRecord;
+    bvhDist: number;
+  }
+
+  const meshCandidates: MeshRayCandidate[] = [];
+  let bestBvhDist = Infinity;
+
+  for (let i = 0; i < preparedRecords.length; i++) {
+    const prep = preparedRecords[i];
+    if (!prep.worldBox.isEmpty() && !_raycaster.ray.intersectsBox(prep.worldBox)) {
+      continue;
+    }
+
+    if (prep.isDeformed) {
+      meshCandidates.push({ prep, bvhDist: 0 });
+      continue;
+    }
+
+    const hitDist = raycastPartBvhWorld(
+      prep.record,
+      prep.isIdentity,
+      _raycaster.ray.origin,
+      _raycaster.ray.direction,
+      0,
+      bestBvhDist < Infinity ? bestBvhDist + 1e-3 : Infinity,
+      clipPlane
+    );
+    if (hitDist < Infinity) {
+      if (hitDist < bestBvhDist) {
+        bestBvhDist = hitDist;
+      }
+      meshCandidates.push({ prep, bvhDist: hitDist });
+    }
+  }
+
+  if (meshCandidates.length > 1) {
+    meshCandidates.sort((a, b) => a.bvhDist - b.bvhDist);
+  }
+
+  let closestMeshHit: THREE.Intersection<THREE.Object3D> | null = null;
+  let closestHitPart: TessellatedPart | null = null;
+
+  for (let i = 0; i < meshCandidates.length; i++) {
+    const cand = meshCandidates[i];
+    if (closestMeshHit && cand.bvhDist > closestMeshHit.distance + 1e-3) {
+      break;
+    }
+    const hits = _raycaster.intersectObject(cand.prep.record.mesh, false);
+    for (let hIdx = 0; hIdx < hits.length; hIdx++) {
+      const h = hits[hIdx];
+      if (clipPlane && clipPlane.distanceToPoint(h.point) < -1e-3) {
+        continue;
+      }
+      if (!closestMeshHit || h.distance < closestMeshHit.distance) {
+        closestMeshHit = h;
+        closestHitPart = cand.prep.record.part;
+      }
+      break;
+    }
+  }
+
   const allowPickThrough = displayMode === 'wireframe' || displayMode === 'xray';
+  const allowSmoothEdges = Boolean(includeSmoothEdges || measureMode);
 
-  // Step 2: Screen-space Edge Picking (with Priority!)
+  // Step 2: Screen-space Edge Picking with 2D BBox Culling & World-Matrix Transforms
   const thresholdSq = edgeThresholdPx * edgeThresholdPx;
+  const marginNdcX = (edgeThresholdPx / viewportSize.width) * 2 + 1e-4;
+  const marginNdcY = (edgeThresholdPx / viewportSize.height) * 2 + 1e-4;
+
   interface EdgeCandidate {
     part: TessellatedPart;
     edge: EdgeMeta;
@@ -1134,15 +1592,73 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
 
   const edgeCandidates: EdgeCandidate[] = [];
 
-  for (const record of visibleRecords) {
+  for (let rIdx = 0; rIdx < preparedRecords.length; rIdx++) {
+    const prep = preparedRecords[rIdx];
+    const { record, localBox, isIdentity } = prep;
     const part = record.part;
-    for (const edge of part.edges) {
-      // Only pick real sharp edges — never let invisible cylinder seams or already-filleted
-      // G1 tangent transition lines steal clicks from faces or fail on Fillet/Chamfer!
-      if (edge.edgeKind === 'seam' || edge.edgeKind === 'smooth') continue;
+    if (part.edges.length === 0) continue;
+
+    const viewWorldMat = isIdentity
+      ? camera.matrixWorldInverse
+      : _viewWorldMat.multiplyMatrices(camera.matrixWorldInverse, record.group.matrixWorld);
+
+    // Part-level 2D screen-space bounding-box cull
+    if (
+      !localBox.isEmpty() &&
+      !localAabbOverlapsPointerNdc(
+        localBox.min.x,
+        localBox.min.y,
+        localBox.min.z,
+        localBox.max.x,
+        localBox.max.y,
+        localBox.max.z,
+        viewWorldMat,
+        camera,
+        isOrtho,
+        ndc.x,
+        ndc.y,
+        marginNdcX,
+        marginNdcY
+      )
+    ) {
+      continue;
+    }
+
+    const worldMat = record.group.matrixWorld;
+
+    for (let eIdx = 0; eIdx < part.edges.length; eIdx++) {
+      const edge = part.edges[eIdx];
+      // Never pick invisible cylindrical seams; only pick G1 smooth edges in Measure / includeSmoothEdges mode
+      if (edge.edgeKind === 'seam') continue;
+      if (edge.edgeKind === 'smooth' && !allowSmoothEdges) continue;
       const pts = edge.points;
       const vertCount = Math.floor(pts.length / 3);
       if (vertCount < 2) continue;
+
+      // Per-edge 2D screen-space bounding-box cull before iterating segments
+      if (vertCount >= 3) {
+        const eb = getEdgeLocalBbox(edge);
+        if (
+          eb &&
+          !localAabbOverlapsPointerNdc(
+            eb[0],
+            eb[1],
+            eb[2],
+            eb[3],
+            eb[4],
+            eb[5],
+            viewWorldMat,
+            camera,
+            isOrtho,
+            ndc.x,
+            ndc.y,
+            marginNdcX,
+            marginNdcY
+          )
+        ) {
+          continue;
+        }
+      }
 
       let bestSegDistSq = Infinity;
       let bestSegWorldPt: THREE.Vector3 | null = null;
@@ -1153,6 +1669,11 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
         const ib = (i + 1) * 3;
         _segA.set(pts[ia], pts[ia + 1], pts[ia + 2]);
         _segB.set(pts[ib], pts[ib + 1], pts[ib + 2]);
+
+        if (!isIdentity) {
+          _segA.applyMatrix4(worldMat);
+          _segB.applyMatrix4(worldMat);
+        }
 
         if (clipPlane && !clipSegmentAgainstPlane(_segA, _segB, clipPlane)) {
           continue;
@@ -1169,6 +1690,18 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
             _scrB
           )
         ) {
+          continue;
+        }
+
+        // Fast 2D pixel AABB rejection for single segments
+        const segMinX = _scrA.x < _scrB.x ? _scrA.x : _scrB.x;
+        const segMaxX = _scrA.x > _scrB.x ? _scrA.x : _scrB.x;
+        if (pointerPx.x < segMinX - edgeThresholdPx || pointerPx.x > segMaxX + edgeThresholdPx) {
+          continue;
+        }
+        const segMinY = _scrA.y < _scrB.y ? _scrA.y : _scrB.y;
+        const segMaxY = _scrA.y > _scrB.y ? _scrA.y : _scrB.y;
+        if (pointerPx.y < segMinY - edgeThresholdPx || pointerPx.y > segMaxY + edgeThresholdPx) {
           continue;
         }
 
@@ -1216,6 +1749,7 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
     for (const cand of edgeCandidates) {
       if (!allowPickThrough) {
         let targetDist = 0;
+        let occMinT = 0;
         if (isOrtho) {
           // Exact parallel orthographic occlusion ray from near plane along camera forward
           const depthAlongView = _occDir
@@ -1225,28 +1759,63 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
           targetDist = depthAlongView - camera.near;
           if (targetDist < 1e-4) continue;
           _occOrigin.copy(cand.worldPoint).addScaledVector(_camForward, -targetDist);
-          _occRaycaster.set(_occOrigin, _camForward);
-          _occRaycaster.near = 0;
-          _occRaycaster.far = targetDist;
+          _occRay.set(_occOrigin, _camForward);
+          occMinT = 0;
         } else {
           // Exact perspective occlusion ray from camera position toward candidate edge point
           _occDir.copy(cand.worldPoint).sub(camera.position);
           targetDist = _occDir.length();
           if (targetDist < 1e-5) continue;
           _occDir.divideScalar(targetDist);
-          _occRaycaster.set(camera.position, _occDir);
-          _occRaycaster.near = camera.near;
-          _occRaycaster.far = targetDist;
+          _occRay.set(camera.position, _occDir);
+          occMinT = camera.near;
         }
 
-        const occHits = _occRaycaster.intersectObjects(meshes, false);
-        const validOccHits = clipPlane
-          ? occHits.filter((h) => clipPlane.distanceToPoint(h.point) >= -1e-3)
-          : occHits;
-
         const tol = isOrtho ? 0.5 : Math.max(0.45, targetDist * 0.012);
-        const isOccluded =
-          validOccHits.length > 0 && validOccHits[0].distance < targetDist - tol;
+        const maxOccDist = targetDist - tol;
+        let isOccluded = false;
+
+        if (maxOccDist > occMinT) {
+          for (let i = 0; i < preparedRecords.length; i++) {
+            const prep = preparedRecords[i];
+            if (!prep.worldBox.isEmpty()) {
+              const boxHit = _occRay.intersectBox(prep.worldBox, _occBoxHit);
+              if (!boxHit) continue;
+              if (_occRay.origin.distanceTo(boxHit) >= maxOccDist) continue;
+            }
+
+            if (prep.isDeformed) {
+              _occRaycaster.set(_occRay.origin, _occRay.direction);
+              _occRaycaster.near = occMinT;
+              _occRaycaster.far = maxOccDist;
+              const occHits = _occRaycaster.intersectObject(prep.record.mesh, false);
+              for (let hIdx = 0; hIdx < occHits.length; hIdx++) {
+                const h = occHits[hIdx];
+                if (clipPlane && clipPlane.distanceToPoint(h.point) < -1e-3) continue;
+                if (h.distance < maxOccDist) {
+                  isOccluded = true;
+                  break;
+                }
+              }
+            } else {
+              const hitDist = raycastPartBvhWorld(
+                prep.record,
+                prep.isIdentity,
+                _occRay.origin,
+                _occRay.direction,
+                occMinT,
+                maxOccDist,
+                clipPlane
+              );
+              if (hitDist < maxOccDist) {
+                isOccluded = true;
+              }
+            }
+
+            if (isOccluded) break;
+          }
+        }
+
         if (isOccluded) {
           continue;
         }
@@ -1281,49 +1850,47 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
   }
 
   // Step 3: Face Picking Fallback
-  if (closestMeshHit && closestMeshHit.faceIndex != null) {
-    const part = meshToPart.get(closestMeshHit.object);
-    if (part) {
-      const faceId = part.triangleFaceIds[closestMeshHit.faceIndex];
-      let faceMeta: FaceMeta | undefined;
-      if (faceId !== undefined && faceId >= 0) {
-        if (part.faces[faceId]?.index === faceId) {
-          faceMeta = part.faces[faceId];
-        } else {
-          faceMeta = part.faces.find((f) => f.index === faceId);
-        }
+  if (closestMeshHit && closestMeshHit.faceIndex != null && closestHitPart) {
+    const part = closestHitPart;
+    const faceId = part.triangleFaceIds[closestMeshHit.faceIndex];
+    let faceMeta: FaceMeta | undefined;
+    if (faceId !== undefined && faceId >= 0) {
+      if (part.faces[faceId]?.index === faceId) {
+        faceMeta = part.faces[faceId];
+      } else {
+        faceMeta = part.faces.find((f) => f.index === faceId);
       }
+    }
 
-      if (faceMeta) {
-        const p = closestMeshHit.point;
-        const hitPoint: [number, number, number] = [
-          round2(p.x),
-          round2(p.y),
-          round2(p.z),
-        ];
-        const exactSelector = `@face(${faceMeta.index})`;
-        // Always anchor face(near: ...) at the exact clicked hitPoint on the surface
-        // (face centroids often float in empty space inside holes or L-brackets!)
-        const geometricSelector =
-          'face(near: [' +
-          hitPoint[0] +
-          'mm, ' +
-          hitPoint[1] +
-          'mm, ' +
-          hitPoint[2] +
-          'mm])';
-        return {
-          kind: 'face',
-          partId: part.id,
-          partName: part.name,
-          face: faceMeta,
-          hitPoint,
-          exactSelector,
-          geometricSelector,
-          semanticSelector: faceMeta.semantic,
-          suggestedSelector: geometricSelector,
-        };
-      }
+    if (faceMeta) {
+      const p = closestMeshHit.point;
+      const hitPoint: [number, number, number] = [
+        round2(p.x),
+        round2(p.y),
+        round2(p.z),
+      ];
+      const exactSelector = `@face(${faceMeta.index})`;
+      // Always anchor face(near: ...) at the exact clicked hitPoint on the surface
+      // (face centroids often float in empty space inside holes or L-brackets!)
+      const geometricSelector =
+        'face(near: [' +
+        hitPoint[0] +
+        'mm, ' +
+        hitPoint[1] +
+        'mm, ' +
+        hitPoint[2] +
+        'mm])';
+      return {
+        kind: 'face',
+        partId: part.id,
+        partName: part.name,
+        face: faceMeta,
+        hitPoint,
+        exactSelector,
+        geometricSelector,
+        semanticSelector: faceMeta.semantic,
+        suggestedSelector: geometricSelector,
+      };
     }
   }
 
@@ -1332,16 +1899,19 @@ export function pickEntityAtPointer(params: PickParams): SelectionTarget | null 
 
 /**
  * Recursively disposes geometries, materials, and attached textures of a Three.js object subtree.
+ * Preserves shared pooled materials (`mat.userData.pooled === true`) and borrowed geometries
+ * (`obj.userData.sharedGeometry === true`).
  */
 export function disposeObject3D(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const meshLike = obj as THREE.Mesh;
-    if (meshLike.geometry) {
+    if (meshLike.geometry && !meshLike.userData?.sharedGeometry) {
       meshLike.geometry.dispose();
     }
     if (meshLike.material) {
       const mats = Array.isArray(meshLike.material) ? meshLike.material : [meshLike.material];
       for (const mat of mats) {
+        if (mat.userData?.pooled) continue;
         for (const value of Object.values(mat)) {
           if (value instanceof THREE.Texture) {
             value.dispose();

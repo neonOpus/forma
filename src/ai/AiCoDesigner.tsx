@@ -102,7 +102,7 @@ const PROVIDER_META: Record<
     label: 'OpenAI-Compatible',
     shortLabel: 'OpenAI',
     requiresKey: true,
-    modelSuggestions: ['gpt-4o-mini', 'gpt-4o', 'o3-mini', 'claude-3-7-sonnet-latest'],
+    modelSuggestions: ['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-4o', 'o3-mini'],
     keyPlaceholder: 'sk-...',
   },
   ollama: {
@@ -710,6 +710,41 @@ const FORMA_AI_STYLES = `
   line-height: 1.35;
 }
 
+.forma-ai-ollama-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  color: #fde68a;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.forma-ai-ollama-hint-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: #fbbf24;
+}
+
+.forma-ai-ollama-hint code {
+  display: block;
+  margin-top: 2px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(6, 8, 13, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #e2e8f0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
 /* Compile-Verify-Repair Pipeline Progress */
 .forma-ai-pipeline {
   display: flex;
@@ -1010,6 +1045,14 @@ export const AiCoDesigner: React.FC<AiCoDesignerProps> = ({
   const activeProvider = settings.provider;
   const activeProviderCfg = settings.providers[activeProvider];
   const providerMeta = PROVIDER_META[activeProvider];
+
+  const httpsOriginForOllama = useMemo(() => {
+    if (activeProvider !== 'ollama') return null;
+    if (typeof window === 'undefined' || window.location?.protocol !== 'https:') return null;
+    const url = (activeProviderCfg.baseUrl || DEFAULT_PROVIDER_BASE_URLS.ollama).trim();
+    const isLocalHttp = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(url);
+    return isLocalHttp ? window.location.origin : null;
+  }, [activeProvider, activeProviderCfg.baseUrl]);
 
   const partsSummary = useMemo(() => summarizeParts(parts), [parts]);
 
@@ -1512,6 +1555,24 @@ export const AiCoDesigner: React.FC<AiCoDesignerProps> = ({
                         placeholder={DEFAULT_PROVIDER_BASE_URLS[activeProvider]}
                       />
                     </div>
+
+                    {httpsOriginForOllama && (
+                      <div className="forma-ai-ollama-hint" role="note">
+                        <span className="forma-ai-ollama-hint-title">
+                          <AlertTriangle size={11} style={{ flexShrink: 0 }} />
+                          <span>HTTPS → Local Ollama Setup</span>
+                        </span>
+                        <span>
+                          Start Ollama with CORS enabled for this origin, and allow local network
+                          (HTTPS → localhost) requests if prompted by Chrome/Edge/Brave:
+                        </span>
+                        <code>{`OLLAMA_ORIGINS="${httpsOriginForOllama}" ollama serve`}</code>
+                        <span style={{ color: 'rgba(253, 230, 138, 0.8)' }}>
+                          Safari blocks HTTP localhost from HTTPS — use Gemini/OpenAI or run Forma
+                          locally.
+                        </span>
+                      </div>
+                    )}
 
                     <div className="forma-ai-privacy-note">
                       <ShieldCheck size={12} style={{ flexShrink: 0, color: '#10b981' }} />

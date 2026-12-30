@@ -15,7 +15,10 @@
 
 import type { TessellatedPart } from '../kernel/types';
 import type { FemMeshDensity, FemMeshQualityMetrics } from './femTypes';
-import { TriangleBvh } from './wallThickness';
+import {
+  computePartGeometryFingerprint,
+  getOrBuildTriangleBvh,
+} from './wallThickness';
 
 export const DENSITY_TO_RES: Record<FemMeshDensity, number> = {
   coarse: 8,
@@ -93,10 +96,12 @@ const GAUSS_DN_NAT = (() => {
   return arr;
 })();
 
-const LEAF_SIZE = 8;
 const MAX_PROJECTION_FRAC = 0.35;
 const MIN_DETJ_RATIO = 0.25;
 const MIN_SCALED_JACOBIAN = 0.25;
+const HEX_MESH_CACHE_LIMIT = 32;
+
+const _hexMeshCache = new Map<string, HexMeshData>();
 
 export interface HexMeshData {
   nx: number;
@@ -138,397 +143,6 @@ function inferDensityFromRes(res: number): FemMeshDensity {
   if (res <= 12) return 'medium';
   if (res <= 16) return 'fine';
   return 'ultra';
-}
-
-/**
- * Lightweight flat DFS-preorder BVH over B-Rep triangles providing exact
- * closest-point-on-surface queries (Christer Ericson Voronoi region test)
- * with zero per-query heap allocations.
- */
-class SurfaceClosestBvh {
-  private readonly v0x: Float64Array;
-  private readonly v0y: Float64Array;
-  private readonly v0z: Float64Array;
-  private readonly v1x: Float64Array;
-  private readonly v1y: Float64Array;
-  private readonly v1z: Float64Array;
-  private readonly v2x: Float64Array;
-  private readonly v2y: Float64Array;
-  private readonly v2z: Float64Array;
-
-  private readonly nodeBounds: Float64Array;
-  private readonly nodeFirstOrRight: Int32Array;
-  private readonly nodeCount: Int32Array;
-  private readonly numNodes: number;
-  private readonly stack = new Int32Array(96);
-
-  constructor(positions: Float32Array, indices: Uint32Array) {
-    const rawTriCount = Math.floor(indices.length / 3);
-    const vertCount = Math.floor(positions.length / 3);
-
-    const tmpV0x = new Float64Array(rawTriCount);
-    const tmpV0y = new Float64Array(rawTriCount);
-    const tmpV0z = new Float64Array(rawTriCount);
-    const tmpV1x = new Float64Array(rawTriCount);
-    const tmpV1y = new Float64Array(rawTriCount);
-    const tmpV1z = new Float64Array(rawTriCount);
-    const tmpV2x = new Float64Array(rawTriCount);
-    const tmpV2y = new Float64Array(rawTriCount);
-    const tmpV2z = new Float64Array(rawTriCount);
-
-    const triMinX = new Float64Array(rawTriCount);
-    const triMinY = new Float64Array(rawTriCount);
-    const triMinZ = new Float64Array(rawTriCount);
-    const triMaxX = new Float64Array(rawTriCount);
-    const triMaxY = new Float64Array(rawTriCount);
-    const triMaxZ = new Float64Array(rawTriCount);
-    const triCx = new Float64Array(rawTriCount);
-    const triCy = new Float64Array(rawTriCount);
-    const triCz = new Float64Array(rawTriCount);
-
-    let valid = 0;
-    for (let t = 0; t < rawTriCount; t++) {
-      const i0 = indices[t * 3];
-      const i1 = indices[t * 3 + 1];
-      const i2 = indices[t * 3 + 2];
-      if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
-
-      const ax = positions[i0 * 3];
-      const ay = positions[i0 * 3 + 1];
-      const az = positions[i0 * 3 + 2];
-      const bx = positions[i1 * 3];
-      const by = positions[i1 * 3 + 1];
-      const bz = positions[i1 * 3 + 2];
-      const cx = positions[i2 * 3];
-      const cy = positions[i2 * 3 + 1];
-      const cz = positions[i2 * 3 + 2];
-
-      if (
-        !Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az) ||
-        !Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz) ||
-        !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)
-      ) {
-        continue;
-      }
-
-      const e1x = bx - ax;
-      const e1y = by - ay;
-      const e1z = bz - az;
-      const e2x = cx - ax;
-      const e2y = cy - ay;
-      const e2z = cz - az;
-      const crx = e1y * e2z - e1z * e2y;
-      const cry = e1z * e2x - e1x * e2z;
-      const crz = e1x * e2y - e1y * e2x;
-      if (crx * crx + cry * cry + crz * crz < 1e-24) continue;
-
-      tmpV0x[valid] = ax;
-      tmpV0y[valid] = ay;
-      tmpV0z[valid] = az;
-      tmpV1x[valid] = bx;
-      tmpV1y[valid] = by;
-      tmpV1z[valid] = bz;
-      tmpV2x[valid] = cx;
-      tmpV2y[valid] = cy;
-      tmpV2z[valid] = cz;
-
-      triMinX[valid] = ax < bx ? (ax < cx ? ax : cx) : bx < cx ? bx : cx;
-      triMinY[valid] = ay < by ? (ay < cy ? ay : cy) : by < cy ? by : cy;
-      triMinZ[valid] = az < bz ? (az < cz ? az : cz) : bz < cz ? bz : cz;
-      triMaxX[valid] = ax > bx ? (ax > cx ? ax : cx) : bx > cx ? bx : cx;
-      triMaxY[valid] = ay > by ? (ay > cy ? ay : cy) : by > cy ? by : cy;
-      triMaxZ[valid] = az > bz ? (az > cz ? az : cz) : bz > cz ? bz : cz;
-
-      triCx[valid] = (ax + bx + cx) * (1 / 3);
-      triCy[valid] = (ay + by + cy) * (1 / 3);
-      triCz[valid] = (az + bz + cz) * (1 / 3);
-      valid++;
-    }
-
-    if (valid === 0) {
-      this.v0x = new Float64Array(0);
-      this.v0y = new Float64Array(0);
-      this.v0z = new Float64Array(0);
-      this.v1x = new Float64Array(0);
-      this.v1y = new Float64Array(0);
-      this.v1z = new Float64Array(0);
-      this.v2x = new Float64Array(0);
-      this.v2y = new Float64Array(0);
-      this.v2z = new Float64Array(0);
-      this.nodeBounds = new Float64Array(0);
-      this.nodeFirstOrRight = new Int32Array(0);
-      this.nodeCount = new Int32Array(0);
-      this.numNodes = 0;
-      return;
-    }
-
-    const triOrder = new Int32Array(valid);
-    for (let i = 0; i < valid; i++) triOrder[i] = i;
-
-    const maxNodes = Math.max(1, 2 * valid);
-    const nodeBounds = new Float64Array(maxNodes * 6);
-    const nodeFirstOrRight = new Int32Array(maxNodes);
-    const nodeCount = new Int32Array(maxNodes);
-    let nextNode = 0;
-
-    const buildNode = (start: number, end: number): number => {
-      const nodeIdx = nextNode++;
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
-      let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
-
-      for (let i = start; i < end; i++) {
-        const t = triOrder[i];
-        if (triMinX[t] < minX) minX = triMinX[t];
-        if (triMinY[t] < minY) minY = triMinY[t];
-        if (triMinZ[t] < minZ) minZ = triMinZ[t];
-        if (triMaxX[t] > maxX) maxX = triMaxX[t];
-        if (triMaxY[t] > maxY) maxY = triMaxY[t];
-        if (triMaxZ[t] > maxZ) maxZ = triMaxZ[t];
-
-        const cx = triCx[t], cy = triCy[t], cz = triCz[t];
-        if (cx < cMinX) cMinX = cx;
-        if (cy < cMinY) cMinY = cy;
-        if (cz < cMinZ) cMinZ = cz;
-        if (cx > cMaxX) cMaxX = cx;
-        if (cy > cMaxY) cMaxY = cy;
-        if (cz > cMaxZ) cMaxZ = cz;
-      }
-
-      const bOff = nodeIdx * 6;
-      nodeBounds[bOff] = minX;
-      nodeBounds[bOff + 1] = minY;
-      nodeBounds[bOff + 2] = minZ;
-      nodeBounds[bOff + 3] = maxX;
-      nodeBounds[bOff + 4] = maxY;
-      nodeBounds[bOff + 5] = maxZ;
-
-      const count = end - start;
-      if (count <= LEAF_SIZE) {
-        nodeFirstOrRight[nodeIdx] = start;
-        nodeCount[nodeIdx] = count;
-        return nodeIdx;
-      }
-
-      const extX = cMaxX - cMinX;
-      const extY = cMaxY - cMinY;
-      const extZ = cMaxZ - cMinZ;
-      const axis = extX >= extY && extX >= extZ ? 0 : extY >= extZ ? 1 : 2;
-      const cArr = axis === 0 ? triCx : axis === 1 ? triCy : triCz;
-      const splitVal =
-        axis === 0
-          ? 0.5 * (cMinX + cMaxX)
-          : axis === 1
-            ? 0.5 * (cMinY + cMaxY)
-            : 0.5 * (cMinZ + cMaxZ);
-
-      let i = start;
-      let j = end - 1;
-      while (i <= j) {
-        if (cArr[triOrder[i]] < splitVal) {
-          i++;
-        } else {
-          const tmp = triOrder[i];
-          triOrder[i] = triOrder[j];
-          triOrder[j] = tmp;
-          j--;
-        }
-      }
-      let mid = i;
-      if (mid === start || mid === end) mid = (start + end) >>> 1;
-
-      buildNode(start, mid);
-      const rightIdx = buildNode(mid, end);
-      nodeFirstOrRight[nodeIdx] = rightIdx;
-      nodeCount[nodeIdx] = 0;
-      return nodeIdx;
-    };
-
-    buildNode(0, valid);
-
-    this.v0x = new Float64Array(valid);
-    this.v0y = new Float64Array(valid);
-    this.v0z = new Float64Array(valid);
-    this.v1x = new Float64Array(valid);
-    this.v1y = new Float64Array(valid);
-    this.v1z = new Float64Array(valid);
-    this.v2x = new Float64Array(valid);
-    this.v2y = new Float64Array(valid);
-    this.v2z = new Float64Array(valid);
-
-    for (let i = 0; i < valid; i++) {
-      const src = triOrder[i];
-      this.v0x[i] = tmpV0x[src];
-      this.v0y[i] = tmpV0y[src];
-      this.v0z[i] = tmpV0z[src];
-      this.v1x[i] = tmpV1x[src];
-      this.v1y[i] = tmpV1y[src];
-      this.v1z[i] = tmpV1z[src];
-      this.v2x[i] = tmpV2x[src];
-      this.v2y[i] = tmpV2y[src];
-      this.v2z[i] = tmpV2z[src];
-    }
-
-    this.numNodes = nextNode;
-    this.nodeBounds = nodeBounds.subarray(0, nextNode * 6);
-    this.nodeFirstOrRight = nodeFirstOrRight.subarray(0, nextNode);
-    this.nodeCount = nodeCount.subarray(0, nextNode);
-  }
-
-  private boxDistSq(nodeIdx: number, px: number, py: number, pz: number): number {
-    const b = nodeIdx * 6;
-    const nb = this.nodeBounds;
-    const dx = px < nb[b] ? nb[b] - px : px > nb[b + 3] ? px - nb[b + 3] : 0;
-    const dy = py < nb[b + 1] ? nb[b + 1] - py : py > nb[b + 4] ? py - nb[b + 4] : 0;
-    const dz = pz < nb[b + 2] ? nb[b + 2] - pz : pz > nb[b + 5] ? pz - nb[b + 5] : 0;
-    return dx * dx + dy * dy + dz * dz;
-  }
-
-  /**
-   * Finds the exact closest point on the B-Rep triangle surface within `maxDistSq`.
-   * Writes `(qx, qy, qz)` into `out` and returns squared distance (`Infinity` if none found).
-   */
-  closestPoint(
-    px: number,
-    py: number,
-    pz: number,
-    maxDistSq: number,
-    out: Float64Array,
-  ): number {
-    if (this.numNodes === 0) return Infinity;
-    let bestDistSq = maxDistSq;
-    if (this.boxDistSq(0, px, py, pz) >= bestDistSq) return Infinity;
-
-    let bestX = px;
-    let bestY = py;
-    let bestZ = pz;
-    let found = false;
-
-    const stack = this.stack;
-    let sp = 0;
-    stack[sp++] = 0;
-
-    const v0x = this.v0x, v0y = this.v0y, v0z = this.v0z;
-    const v1x = this.v1x, v1y = this.v1y, v1z = this.v1z;
-    const v2x = this.v2x, v2y = this.v2y, v2z = this.v2z;
-
-    while (sp > 0) {
-      const nodeIdx = stack[--sp];
-      if (this.boxDistSq(nodeIdx, px, py, pz) >= bestDistSq) continue;
-
-      const count = this.nodeCount[nodeIdx];
-      if (count > 0) {
-        const start = this.nodeFirstOrRight[nodeIdx];
-        const end = start + count;
-        for (let t = start; t < end; t++) {
-          const ax = v0x[t], ay = v0y[t], az = v0z[t];
-          const bx = v1x[t], by = v1y[t], bz = v1z[t];
-          const cx = v2x[t], cy = v2y[t], cz = v2z[t];
-
-          const abx = bx - ax, aby = by - ay, abz = bz - az;
-          const acx = cx - ax, acy = cy - ay, acz = cz - az;
-          const apx = px - ax, apy = py - ay, apz = pz - az;
-
-          let qx: number, qy: number, qz: number;
-
-          const d1 = abx * apx + aby * apy + abz * apz;
-          const d2 = acx * apx + acy * apy + acz * apz;
-          if (d1 <= 0 && d2 <= 0) {
-            qx = ax; qy = ay; qz = az;
-          } else {
-            const bpx = px - bx, bpy = py - by, bpz = pz - bz;
-            const d3 = abx * bpx + aby * bpy + abz * bpz;
-            const d4 = acx * bpx + acy * bpy + acz * bpz;
-            if (d3 >= 0 && d4 <= d3) {
-              qx = bx; qy = by; qz = bz;
-            } else {
-              const vc = d1 * d4 - d3 * d2;
-              if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-                const v = d1 / (d1 - d3);
-                qx = ax + v * abx;
-                qy = ay + v * aby;
-                qz = az + v * abz;
-              } else {
-                const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
-                const d5 = abx * cpx + aby * cpy + abz * cpz;
-                const d6 = acx * cpx + acy * cpy + acz * cpz;
-                if (d6 >= 0 && d5 <= d6) {
-                  qx = cx; qy = cy; qz = cz;
-                } else {
-                  const vb = d5 * d2 - d1 * d6;
-                  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-                    const w = d2 / (d2 - d6);
-                    qx = ax + w * acx;
-                    qy = ay + w * acy;
-                    qz = az + w * acz;
-                  } else {
-                    const va = d3 * d6 - d5 * d4;
-                    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
-                      const denom = (d4 - d3) + (d5 - d6);
-                      const w = denom > 1e-18 ? (d4 - d3) / denom : 0;
-                      qx = bx + w * (cx - bx);
-                      qy = by + w * (cy - by);
-                      qz = bz + w * (cz - bz);
-                    } else {
-                      const inv = 1 / (va + vb + vc);
-                      const v = vb * inv;
-                      const w = vc * inv;
-                      qx = ax + v * abx + w * acx;
-                      qy = ay + v * aby + w * acy;
-                      qz = az + v * abz + w * acz;
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          const dx = px - qx;
-          const dy = py - qy;
-          const dz = pz - qz;
-          const distSq = dx * dx + dy * dy + dz * dz;
-          if (distSq < bestDistSq) {
-            bestDistSq = distSq;
-            bestX = qx;
-            bestY = qy;
-            bestZ = qz;
-            found = true;
-            if (bestDistSq <= 1e-18) {
-              out[0] = bestX;
-              out[1] = bestY;
-              out[2] = bestZ;
-              return 0;
-            }
-          }
-        }
-      } else {
-        const left = nodeIdx + 1;
-        const right = this.nodeFirstOrRight[nodeIdx];
-        const dL = this.boxDistSq(left, px, py, pz);
-        const dR = this.boxDistSq(right, px, py, pz);
-        if (dL < bestDistSq && dR < bestDistSq) {
-          if (dL <= dR) {
-            stack[sp++] = right;
-            stack[sp++] = left;
-          } else {
-            stack[sp++] = left;
-            stack[sp++] = right;
-          }
-        } else if (dL < bestDistSq) {
-          stack[sp++] = left;
-        } else if (dR < bestDistSq) {
-          stack[sp++] = right;
-        }
-      }
-    }
-
-    if (!found) return Infinity;
-    out[0] = bestX;
-    out[1] = bestY;
-    out[2] = bestZ;
-    return bestDistSq;
-  }
 }
 
 /**
@@ -834,7 +448,21 @@ export function buildConformingHexMesh(
     return emptyMesh();
   }
 
-  const bvh = new TriangleBvh(pos, idx);
+  const cacheKey = `${computePartGeometryFingerprint(part, false)}|${resolvedRes}|${conforming ? 1 : 0}`;
+  const cachedMesh = _hexMeshCache.get(cacheKey);
+  if (cachedMesh) {
+    _hexMeshCache.delete(cacheKey);
+    _hexMeshCache.set(cacheKey, cachedMesh);
+    if (cachedMesh.quality.density === density) {
+      return cachedMesh;
+    }
+    return {
+      ...cachedMesh,
+      quality: { ...cachedMesh.quality, density },
+    };
+  }
+
+  const bvh = getOrBuildTriangleBvh(part);
   if (bvh.triCount === 0) {
     return emptyMesh();
   }
@@ -1093,7 +721,7 @@ export function buildConformingHexMesh(
       return true;
     };
 
-    const surfaceBvh = new SurfaceClosestBvh(pos, idx);
+    // Reuse the exact unified TriangleBvh built above (zero duplicate BVH build!)
     const minH = Math.min(hx, hy, hz);
     const maxH = Math.max(hx, hy, hz);
     const maxDisp = MAX_PROJECTION_FRAC * minH;
@@ -1112,7 +740,7 @@ export function buildConformingHexMesh(
       const y0 = origCoords[o + 1];
       const z0 = origCoords[o + 2];
 
-      const distSq = surfaceBvh.closestPoint(x0, y0, z0, searchRadiusSq, closestPt);
+      const distSq = bvh.closestPoint(x0, y0, z0, searchRadiusSq, closestPt);
       if (!Number.isFinite(distSq)) continue;
 
       if (distSq <= 1e-12) {
@@ -1253,7 +881,7 @@ export function buildConformingHexMesh(
       ? (conformedNodeCount / boundaryNodeCount) * 100
       : 0;
 
-  return {
+  const built: HexMeshData = {
     nx,
     ny,
     nz,
@@ -1280,4 +908,11 @@ export function buildConformingHexMesh(
       meshingMs: performance.now() - t0,
     },
   };
+
+  _hexMeshCache.set(cacheKey, built);
+  if (_hexMeshCache.size > HEX_MESH_CACHE_LIMIT) {
+    const oldest = _hexMeshCache.keys().next().value;
+    if (oldest !== undefined) _hexMeshCache.delete(oldest);
+  }
+  return built;
 }

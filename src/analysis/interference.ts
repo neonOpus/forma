@@ -1,4 +1,5 @@
 import type { TessellatedPart } from '../kernel/types';
+import { computePartGeometryFingerprint } from './wallThickness';
 
 export type ClearanceStatus = 'collision' | 'touching' | 'tight' | 'clear';
 
@@ -150,7 +151,6 @@ function nodeExtentSq(bounds: Float64Array, off: number): number {
 }
 
 interface PartBvh {
-  part: TessellatedPart;
   triCount: number;
   /** Compact triangle vertices [ax,ay,az, bx,by,bz, cx,cy,cz, ...] (length = triCount * 9) */
   triVerts: Float64Array;
@@ -177,6 +177,37 @@ interface PartBvh {
   };
   /** True when the mesh encloses non-negligible signed volume (consistent outward normals available) */
   hasReliableOutwardNormal: boolean;
+}
+
+const PART_BVH_LRU_LIMIT = 128;
+const _partBvhByRef = new WeakMap<Float32Array, { key: string; bvh: PartBvh }>();
+const _partBvhLru = new Map<string, PartBvh>();
+
+function getOrBuildPartBvh(part: TessellatedPart): PartBvh {
+  const pos = part.positions;
+  if (!pos || pos.length < 9) {
+    return buildPartBvh(part);
+  }
+  const key = computePartGeometryFingerprint(part, false);
+  const byRef = _partBvhByRef.get(pos);
+  if (byRef && byRef.key === key) {
+    return byRef.bvh;
+  }
+  const fromLru = _partBvhLru.get(key);
+  if (fromLru) {
+    _partBvhLru.delete(key);
+    _partBvhLru.set(key, fromLru);
+    _partBvhByRef.set(pos, { key, bvh: fromLru });
+    return fromLru;
+  }
+  const bvh = buildPartBvh(part);
+  _partBvhLru.set(key, bvh);
+  if (_partBvhLru.size > PART_BVH_LRU_LIMIT) {
+    const oldest = _partBvhLru.keys().next().value;
+    if (oldest !== undefined) _partBvhLru.delete(oldest);
+  }
+  _partBvhByRef.set(pos, { key, bvh });
+  return bvh;
 }
 
 function buildPartBvh(part: TessellatedPart): PartBvh {
@@ -334,7 +365,6 @@ function buildPartBvh(part: TessellatedPart): PartBvh {
 
   if (validCount === 0) {
     return {
-      part,
       triCount: 0,
       triVerts,
       triNormals,
@@ -468,7 +498,6 @@ function buildPartBvh(part: TessellatedPart): PartBvh {
   buildNode(0, validCount, 0);
 
   return {
-    part,
     triCount: validCount,
     triVerts,
     triNormals,
@@ -1692,27 +1721,101 @@ export function analyzeAssemblyClearance(
       ? options.tightClearanceMm
       : DEFAULT_TIGHT_CLEARANCE_MM;
 
-  // Build one lightweight BVH per part (reused across all N*(N-1)/2 pairs)
-  const bvhs = parts.map((part) => buildPartBvh(part));
+  // Retrieve cached geometry BVH per part (reused across all pairs and across runs)
+  const n = parts.length;
+  const bvhs = new Array<PartBvh>(n);
+  const minX = new Float64Array(n);
+  const maxX = new Float64Array(n);
+  const sapOrder = new Int32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const bvh = getOrBuildPartBvh(parts[i]);
+    bvhs[i] = bvh;
+    minX[i] = bvh.bbox.min[0];
+    maxX[i] = bvh.bbox.max[0];
+    sapOrder[i] = i;
+  }
+
+  // X-axis Sweep-and-Prune ordering: sort part indices by bbox minX ascending
+  sapOrder.sort((a, b) => minX[a] - minX[b]);
+
+  // For medium/large assemblies (>= 16 parts), pairs separated by more than tightClearanceMm + margin
+  // are guaranteed 'clear' and use fast AABB lower-bound distances without entering BVH traversal.
+  const useLargeAssemblyCutoff = n >= 16;
+  const exactDistCutoff = useLargeAssemblyCutoff
+    ? Math.max(tightClearanceMm + 2.0, tightClearanceMm * 4)
+    : Infinity;
 
   const pairs: PartPairClearance[] = [];
   let collisionCount = 0;
   let tightCount = 0;
   let touchingCount = 0;
 
-  for (let i = 0; i < bvhs.length; i++) {
-    const bvhA = bvhs[i];
-    for (let j = i + 1; j < bvhs.length; j++) {
+  for (let si = 0; si < n; si++) {
+    const idxI = sapOrder[si];
+    const maxXI = maxX[idxI];
+
+    for (let sj = si + 1; sj < n; sj++) {
+      const idxJ = sapOrder[sj];
+      const dx = minX[idxJ] - maxXI;
+
+      // Preserve canonical original part order (partA = lower index, partB = higher index)
+      const i = idxI < idxJ ? idxI : idxJ;
+      const j = idxI < idxJ ? idxJ : idxI;
+      const partA = parts[i];
+      const partB = parts[j];
+      const bvhA = bvhs[i];
       const bvhB = bvhs[j];
 
-      // 1. Broad-phase AABB gap check
+      // X-axis Sweep-and-Prune early exit for large assemblies:
+      // Once minX[sj] - maxX[si] > exactDistCutoff, ALL remaining sk >= sj are strictly farther
+      // along X and guaranteed 'clear' -> emit fast AABB lower-bound distances in a tight loop.
+      if (useLargeAssemblyCutoff && dx > exactDistCutoff) {
+        for (let sk = sj; sk < n; sk++) {
+          const idxK = sapOrder[sk];
+          const pi = idxI < idxK ? idxI : idxK;
+          const pj = idxI < idxK ? idxK : idxI;
+          const distResult = computeBboxClosestPoints(bvhs[pi].bbox, bvhs[pj].bbox);
+          pairs.push({
+            partAId: parts[pi].id,
+            partAName: parts[pi].name,
+            partBId: parts[pj].id,
+            partBName: parts[pj].name,
+            status: 'clear',
+            minDistanceMm: distResult.minDistanceMm,
+            intersectingPairs: 0,
+            pointA: distResult.pointA,
+            pointB: distResult.pointB,
+          });
+        }
+        break;
+      }
+
+      // 1. Broad-phase 3D AABB gap check
       const broadphaseGap = aabbDistance(bvhA.bbox, bvhB.bbox);
+
+      // Fast path for non-nearby pairs on large assemblies
+      if (useLargeAssemblyCutoff && broadphaseGap > exactDistCutoff) {
+        const distResult = computeBboxClosestPoints(bvhA.bbox, bvhB.bbox);
+        pairs.push({
+          partAId: partA.id,
+          partAName: partA.name,
+          partBId: partB.id,
+          partBName: partB.name,
+          status: 'clear',
+          minDistanceMm: distResult.minDistanceMm,
+          intersectingPairs: 0,
+          pointA: distResult.pointA,
+          pointB: distResult.pointB,
+        });
+        continue;
+      }
 
       let intersectingPairs = 0;
       let collisionWitness: [number, number, number] | null = null;
 
       // 2. Narrow-phase penetration + containment check (only needed when AABBs overlap/touch)
-      if (broadphaseGap <= BROADPHASE_OVERLAP_EPS) {
+      if (dx <= BROADPHASE_OVERLAP_EPS && broadphaseGap <= BROADPHASE_OVERLAP_EPS) {
         const pen = detectMeshPenetration(bvhA, bvhB);
         if (pen.intersectingPairs > 0) {
           intersectingPairs = pen.intersectingPairs;
@@ -1736,10 +1839,10 @@ export function analyzeAssemblyClearance(
       if (intersectingPairs > 0 && collisionWitness) {
         collisionCount++;
         pairs.push({
-          partAId: bvhA.part.id,
-          partAName: bvhA.part.name,
-          partBId: bvhB.part.id,
-          partBName: bvhB.part.name,
+          partAId: partA.id,
+          partAName: partA.name,
+          partBId: partB.id,
+          partBName: partB.name,
           status: 'collision',
           minDistanceMm: 0,
           intersectingPairs,
@@ -1750,12 +1853,7 @@ export function analyzeAssemblyClearance(
       }
 
       // 3. Exact minimum Euclidean surface distance & witness points via dual-tree BVH branch-and-bound.
-      // For large mega-assemblies (>= 16 parts), distant clear pairs far beyond tightClearanceMm
-      // use fast broadphase AABB witness bounds so 50+ curved-part assemblies stay ~10ms!
-      const distResult =
-        bvhs.length >= 16 && broadphaseGap > Math.max(tightClearanceMm * 8, 12)
-          ? computeBboxClosestPoints(bvhA.bbox, bvhB.bbox)
-          : computeExactMinSurfaceDistance(bvhA, bvhB);
+      const distResult = computeExactMinSurfaceDistance(bvhA, bvhB);
       let status: ClearanceStatus;
       if (distResult.minDistanceMm <= TOUCHING_THRESHOLD_MM) {
         status = 'touching';
@@ -1768,10 +1866,10 @@ export function analyzeAssemblyClearance(
       }
 
       pairs.push({
-        partAId: bvhA.part.id,
-        partAName: bvhA.part.name,
-        partBId: bvhB.part.id,
-        partBName: bvhB.part.name,
+        partAId: partA.id,
+        partAName: partA.name,
+        partBId: partB.id,
+        partBName: partB.name,
         status,
         minDistanceMm: distResult.minDistanceMm,
         intersectingPairs: 0,

@@ -7,6 +7,7 @@ import {
   EyeOff,
   FileText,
   Layers,
+  Loader2,
   Maximize2,
   Printer,
   Scissors,
@@ -14,10 +15,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { DfmReport } from '../analysis/dfm';
 import {
-  generateDrawingSheet,
-  type DrawingTheme,
+  getAnalysisClient,
+  isAnalysisCancelledError,
+} from '../analysis/analysisClient';
+import type { DfmReport } from '../analysis/dfm';
+import type {
+  DrawingSheetResult,
+  DrawingTheme,
 } from '../export/drawingSheet';
 import type { TessellatedPart } from '../kernel/types';
 
@@ -25,6 +30,7 @@ export interface DrawingPreviewModalProps {
   open: boolean;
   title: string;
   parts: TessellatedPart[];
+  partsKey?: string;
   dfmReport: DfmReport | null;
   onClose: () => void;
 }
@@ -48,6 +54,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
   open,
   title,
   parts,
+  partsKey,
   dfmReport,
   onClose,
 }) => {
@@ -60,18 +67,68 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
     kind: 'info' | 'warning';
     text: string;
   } | null>(null);
+  const [sheet, setSheet] = useState<DrawingSheetResult | null>(null);
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [genError, setGenError] = useState<string | null>(null);
 
-  const sheet = useMemo(() => {
-    if (!open) return null;
-    return generateDrawingSheet(parts, {
-      title: title || 'Forma CAD Drawing',
-      dfmReport,
-      theme,
-      showHiddenLines,
-      showSectionView,
-      sectionAxis,
-    });
-  }, [open, parts, title, dfmReport, theme, showHiddenLines, showSectionView, sectionAxis]);
+  const effectivePartsKey = useMemo(() => {
+    if (partsKey) return partsKey;
+    return parts.length === 0
+      ? 'empty'
+      : parts.map((p) => `${p.id}:${p.contentHash ?? p.positions.length}`).join('|');
+  }, [partsKey, parts]);
+
+  // Generate 2D ISO drawing & BVH HLR asynchronously off the main thread via AnalysisWorker
+  useEffect(() => {
+    if (!open) {
+      getAnalysisClient().cancel('drawingSheet');
+      setIsGenerating(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsGenerating(true);
+    setGenError(null);
+
+    getAnalysisClient()
+      .generateDrawingSheet(
+        parts,
+        {
+          title: title || 'Forma CAD Drawing',
+          dfmReport,
+          theme,
+          showHiddenLines,
+          showSectionView,
+          sectionAxis,
+        },
+        effectivePartsKey
+      )
+      .then((result) => {
+        if (!cancelled) {
+          setSheet(result);
+          setIsGenerating(false);
+        }
+      })
+      .catch((err) => {
+        if (cancelled || isAnalysisCancelledError(err)) return;
+        setGenError(err instanceof Error ? err.message : String(err));
+        setIsGenerating(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    parts,
+    effectivePartsKey,
+    title,
+    dfmReport,
+    theme,
+    showHiddenLines,
+    showSectionView,
+    sectionAxis,
+  ]);
 
   // Auto-clear transient status notices
   useEffect(() => {
@@ -223,7 +280,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
     });
   }, []);
 
-  if (!open || !sheet) return null;
+  if (!open) return null;
 
   const isFit = zoom === 'fit';
   const paperWidthPx = isFit ? undefined : Math.round((BASE_SHEET_WIDTH_PX * zoom) / 100);
@@ -349,7 +406,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
                     color: '#6ee7b7',
                   }}
                 >
-                  Scale {sheet.scaleLabel}
+                  Scale {sheet?.scaleLabel ?? '…'}
                 </span>
 
                 <span
@@ -373,7 +430,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
                 <span
                   className="tabular-nums"
                   title={
-                    sheet.hlrStats
+                    sheet?.hlrStats
                       ? `HLR: ${sheet.hlrStats.visibleEdges} visible, ${sheet.hlrStats.hiddenEdges} hidden (${sheet.hlrStats.hlrMs.toFixed(1)} ms)`
                       : 'Hidden-Line Removal'
                   }
@@ -396,7 +453,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
                   }}
                 >
                   HLR
-                  {sheet.hlrStats
+                  {sheet?.hlrStats
                     ? showHiddenLines
                       ? ` · ${sheet.hlrStats.hiddenEdges}H`
                       : ' · Clean'
@@ -793,6 +850,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
             <button
               type="button"
               onClick={handleDownloadSvg}
+              disabled={!sheet || isGenerating}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -802,7 +860,8 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
                 border: '1px solid rgba(255, 255, 255, 0.15)',
                 background: 'rgba(255, 255, 255, 0.06)',
                 color: '#f1f5f9',
-                cursor: 'pointer',
+                cursor: !sheet || isGenerating ? 'not-allowed' : 'pointer',
+                opacity: !sheet || isGenerating ? 0.55 : 1,
                 fontSize: 12,
                 fontWeight: 600,
               }}
@@ -814,6 +873,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
             <button
               type="button"
               onClick={handlePrintPdf}
+              disabled={!sheet || isGenerating}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -823,7 +883,8 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
                 border: '1px solid rgba(79, 142, 247, 0.55)',
                 background: 'linear-gradient(180deg, #4f8ef7 0%, #3b78e7 100%)',
                 color: '#ffffff',
-                cursor: 'pointer',
+                cursor: !sheet || isGenerating ? 'not-allowed' : 'pointer',
+                opacity: !sheet || isGenerating ? 0.55 : 1,
                 fontSize: 12,
                 fontWeight: 600,
                 boxShadow: '0 4px 14px rgba(79, 142, 247, 0.28)',
@@ -838,6 +899,7 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
         {/* Scrollable Drawing Preview Stage */}
         <div
           style={{
+            position: 'relative',
             flex: 1,
             minHeight: 0,
             overflow: 'auto',
@@ -849,27 +911,80 @@ export const DrawingPreviewModal: React.FC<DrawingPreviewModalProps> = ({
               'radial-gradient(circle at 50% 35%, rgba(30, 41, 66, 0.52) 0%, rgba(8, 11, 18, 0.96) 75%)',
           }}
         >
-          <div
-            className="forma-drawing-paper"
-            style={{
-              width: isFit ? '100%' : `${paperWidthPx}px`,
-              maxWidth: isFit
-                ? 'min(100%, calc((100vh - 205px) * 297 / 210))'
-                : undefined,
-              height: isFit ? undefined : `${paperHeightPx}px`,
-              aspectRatio: '297 / 210',
-              flexShrink: 0,
-              borderRadius: 3,
-              overflow: 'hidden',
-              background: theme === 'blueprint' ? '#0b1c36' : '#ffffff',
-              boxShadow:
-                theme === 'blueprint'
-                  ? '0 22px 60px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(125, 211, 252, 0.25)'
-                  : '0 22px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.16)',
-              transition: 'width 150ms ease, height 150ms ease',
-            }}
-            dangerouslySetInnerHTML={{ __html: sheet.svg }}
-          />
+          {isGenerating && sheet && (
+            <div
+              style={{
+                position: 'absolute',
+                top: 14,
+                right: 18,
+                zIndex: 10,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '4px 10px',
+                borderRadius: 999,
+                background: 'rgba(13, 17, 26, 0.92)',
+                border: '1px solid rgba(56, 189, 248, 0.42)',
+                color: '#7dd3fc',
+                fontSize: 11,
+                fontWeight: 600,
+                backdropFilter: 'blur(10px)',
+                boxShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
+              }}
+            >
+              <Loader2 size={12} className="forma-spin" />
+              <span>Updating HLR…</span>
+            </div>
+          )}
+
+          {sheet ? (
+            <div
+              className="forma-drawing-paper"
+              style={{
+                width: isFit ? '100%' : `${paperWidthPx}px`,
+                maxWidth: isFit
+                  ? 'min(100%, calc((100vh - 205px) * 297 / 210))'
+                  : undefined,
+                height: isFit ? undefined : `${paperHeightPx}px`,
+                aspectRatio: '297 / 210',
+                flexShrink: 0,
+                borderRadius: 3,
+                overflow: 'hidden',
+                background: theme === 'blueprint' ? '#0b1c36' : '#ffffff',
+                opacity: isGenerating ? 0.72 : 1,
+                boxShadow:
+                  theme === 'blueprint'
+                    ? '0 22px 60px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(125, 211, 252, 0.25)'
+                    : '0 22px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.16)',
+                transition: 'width 150ms ease, height 150ms ease, opacity 140ms ease',
+              }}
+              dangerouslySetInnerHTML={{ __html: sheet.svg }}
+            />
+          ) : (
+            <div
+              style={{
+                display: 'inline-flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 10,
+                padding: '22px 28px',
+                borderRadius: 12,
+                background: 'rgba(13, 17, 26, 0.88)',
+                border: '1px solid rgba(255, 255, 255, 0.12)',
+                color: genError ? '#fda4af' : '#cbd5e1',
+                fontSize: 12.5,
+              }}
+            >
+              {genError ? (
+                <span>Drawing generation failed: {genError}</span>
+              ) : (
+                <>
+                  <Loader2 size={22} color="#38bdf8" className="forma-spin" />
+                  <span>Generating ISO 128 HLR Blueprint off main thread…</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Footer Info Bar */}

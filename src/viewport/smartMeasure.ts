@@ -25,6 +25,8 @@ export interface FittedCylinder3D {
   axis: Vec3;
   radiusMm: number;
   diameterMm: number;
+  /** Axial height (span along cylinder axis between end caps) in mm */
+  heightMm: number;
   areaMm2: number;
   rmsErrorMm: number;
   /** True when surface normals point inward toward the axis (internal bore / hole) */
@@ -41,6 +43,8 @@ export interface SingleEntityMeasurement {
   diameterMm?: number;
   /** Exact radius in mm for cylindrical faces or circular edges */
   radiusMm?: number;
+  /** Exact axial height in mm for cylindrical faces */
+  heightMm?: number;
   /** True when a cylindrical face is an internal bore rather than external boss */
   isInternalBore?: boolean;
   /** Exact arc/polyline length in mm for edges */
@@ -91,6 +95,8 @@ export interface PairEntityMeasurement {
   radialClearanceMm?: number;
   /** Perpendicular distance between two parallel cylinder axes in mm */
   axisSpacingMm?: number;
+  /** Exact far-end axial depth/height of a perpendicular cylinder relative to a plane in mm */
+  axialDepthMm?: number;
   /** Signed ΔX component (anchorB.x - anchorA.x) in mm */
   dx: number;
   /** Signed ΔY component (anchorB.y - anchorA.y) in mm */
@@ -664,6 +670,8 @@ export function fitCylinderFromFace(
   }
 
   const tMid = Number.isFinite(tMin) && Number.isFinite(tMax) ? 0.5 * (tMin + tMax) : 0;
+  const heightMm =
+    Number.isFinite(tMin) && Number.isFinite(tMax) ? cleanZero(Math.max(0, tMax - tMin)) : 0;
   const center = cleanVec3(
     add3(ref, add3(add3(scale3(u, fit2d.cx), scale3(v, fit2d.cy)), scale3(axis, tMid)))
   );
@@ -703,6 +711,7 @@ export function fitCylinderFromFace(
     axis,
     radiusMm: cleanZero(fit2d.radius),
     diameterMm: cleanZero(fit2d.radius * 2),
+    heightMm,
     areaMm2: cleanZero(areaMm2),
     rmsErrorMm: cleanZero(fit2d.rmsError),
     isInternalBore: outwardScore < 0,
@@ -755,6 +764,7 @@ export function inspectSingleEntity(
           semantic,
           diameterMm: fitted.diameterMm,
           radiusMm: fitted.radiusMm,
+          heightMm: fitted.heightMm,
           isInternalBore: fitted.isInternalBore,
           areaMm2: fitted.areaMm2,
           axis: fitted.axis,
@@ -1130,7 +1140,13 @@ export function measureEntityPair(
         };
       }
 
-      const radialClearanceMm = cleanZero(axisSpacingMm - rA - rB);
+      const rMax = Math.max(rA, rB);
+      const rMin = Math.min(rA, rB);
+      // Detect when the smaller cylinder lies inside the larger cylinder (eccentric internal bore/shaft)
+      const isNested = axisSpacingMm + rMin <= rMax + COAXIAL_SPACING_TOL_MM;
+      const radialClearanceMm = cleanZero(
+        isNested ? rMax - rMin - axisSpacingMm : axisSpacingMm - rA - rB
+      );
       const projB = cleanVec3(add3(entityA.center, perpVec));
       return {
         relation: 'parallel-cylinders',
@@ -1149,7 +1165,9 @@ export function measureEntityPair(
         dz,
         displayPointA: entityA.center,
         displayPointB: projB,
-        headline: `Axis C-C ${formatMm(axisSpacingMm)} mm · Clearance ${formatMm(radialClearanceMm)} mm`,
+        headline: isNested
+          ? `Eccentric C-C ${formatMm(axisSpacingMm)} mm · Annular Gap ${formatMm(radialClearanceMm)} mm`
+          : `Axis C-C ${formatMm(axisSpacingMm)} mm · Clearance ${formatMm(radialClearanceMm)} mm`,
       };
     }
 
@@ -1192,6 +1210,8 @@ export function measureEntityPair(
         minDistanceMm: clearance,
         euclideanDistanceMm,
         centerDistanceMm,
+        isParallel: true,
+        angleDeg: 0,
         axisSpacingMm: axisToPlaneMm,
         radialClearanceMm: cleanZero(axisToPlaneMm - (cyl.radiusMm ?? 0)),
         dx,
@@ -1200,6 +1220,66 @@ export function measureEntityPair(
         displayPointA: anchorA,
         displayPointB: anchorB,
         headline: `Axis–Plane ${formatMm(axisToPlaneMm)} mm · Min ${formatMm(clearance)} mm`,
+      };
+    }
+
+    // Cylinder axis perpendicular to plane (|axis · normal| > cos(2°)) -> exact axial depth/distance + Ø/R
+    if (axisDotNorm > Math.cos((2 * Math.PI) / 180)) {
+      const halfH = (cyl.heightMm ?? 0) * 0.5;
+      const endA = cleanVec3(add3(cyl.center, scale3(cAxis, -halfH)));
+      const endB = cleanVec3(add3(cyl.center, scale3(cAxis, halfH)));
+      const sA = dot3(sub3(endA, pln.center), pNorm);
+      const sB = dot3(sub3(endB, pln.center), pNorm);
+      const absA = Math.abs(sA);
+      const absB = Math.abs(sB);
+      const straddlesPlane = sA * sB < -1e-6;
+      const minAxialMm = straddlesPlane ? 0 : cleanZero(Math.min(absA, absB));
+      const maxAxialMm = cleanZero(Math.max(absA, absB));
+
+      const cylRadius = cyl.radiusMm ?? 0;
+      const cylDiam = cyl.diameterMm ?? cylRadius * 2;
+      const useFarEnd = minAxialMm <= 1e-4 && maxAxialMm > 1e-4;
+      const caliperCylPt = useFarEnd
+        ? absA >= absB
+          ? endA
+          : endB
+        : absA <= absB
+          ? endA
+          : endB;
+      const caliperSigned = useFarEnd
+        ? absA >= absB
+          ? sA
+          : sB
+        : absA <= absB
+          ? sA
+          : sB;
+      const caliperPlanePt = cleanVec3(sub3(caliperCylPt, scale3(pNorm, caliperSigned)));
+
+      const headline =
+        halfH > 1e-4
+          ? minAxialMm <= 1e-4
+            ? `Axial Depth ${formatMm(maxAxialMm)} mm · Ø ${formatMm(cylDiam)} mm (R ${formatMm(cylRadius)} mm)`
+            : `Axial Dist ${formatMm(minAxialMm)} mm (Depth ${formatMm(maxAxialMm)} mm) · Ø ${formatMm(cylDiam)} mm (R ${formatMm(cylRadius)} mm)`
+          : `Axial Dist ${formatMm(minAxialMm)} mm · Ø ${formatMm(cylDiam)} mm (R ${formatMm(cylRadius)} mm)`;
+
+      return {
+        relation: 'cylinder-to-plane',
+        entityA,
+        entityB,
+        minDistanceMm: minAxialMm,
+        euclideanDistanceMm,
+        centerDistanceMm,
+        signedGapMm: cleanZero(dot3(sub3(cyl.center, pln.center), pNorm)),
+        isParallel: false,
+        angleDeg: 90,
+        axisSpacingMm: axisToPlaneMm,
+        axialDepthMm: maxAxialMm,
+        dx,
+        dy,
+        dz,
+        displayPointA: hasCylA ? caliperCylPt : caliperPlanePt,
+        displayPointB: hasCylA ? caliperPlanePt : caliperCylPt,
+        headline,
       };
     }
   }

@@ -15,6 +15,7 @@ export interface GizmoCommitPayload {
   partName: string;
   delta?: [number, number, number];
   rotationDeg?: [number, number, number];
+  pivotOrigin?: [number, number, number];
   distanceMm?: number;
   radiusMm?: number;
   faceSelector?: string;
@@ -165,6 +166,221 @@ const _hitPt = new THREE.Vector3();
 const _tmpVecA = new THREE.Vector3();
 const _tmpVecB = new THREE.Vector3();
 const _tmpMat4 = new THREE.Matrix4();
+const _triTmp = new THREE.Triangle();
+const _triClosest = new THREE.Vector3();
+const _edgePtA = new THREE.Vector3();
+const _edgePtB = new THREE.Vector3();
+
+type GizmoCamera = THREE.PerspectiveCamera | THREE.OrthographicCamera;
+
+function isOrthographicCamera(camera: GizmoCamera): camera is THREE.OrthographicCamera {
+  return (
+    camera instanceof THREE.OrthographicCamera ||
+    (camera as unknown as { isOrthographicCamera?: boolean }).isOrthographicCamera === true
+  );
+}
+
+/**
+ * Configures `raycaster` from NDC and camera, shifting the ray origin to the
+ * orthographic near plane when using an OrthographicCamera so picking, plane
+ * intersection, and axis projection work reliably across the full frustum.
+ */
+function setRaycasterFromCamera(
+  raycaster: THREE.Raycaster,
+  ndc: THREE.Vector2,
+  camera: GizmoCamera
+): void {
+  raycaster.setFromCamera(ndc, camera);
+  if (isOrthographicCamera(camera)) {
+    raycaster.ray.origin.addScaledVector(raycaster.ray.direction, camera.near);
+  }
+}
+
+/**
+ * Computes the normalized bisector `(n1 + n2).normalize()` of the two adjacent face
+ * normals meeting along `edge` at local point `anchorLocal`. Returns `null` if fewer
+ * than 2 adjacent faces are found or their normals cancel (degenerate 180° edge).
+ */
+function computeEdgeAdjacentFaceBisector(
+  part: TessellatedPart,
+  edge: EdgeMeta,
+  anchorLocal: [number, number, number]
+): THREE.Vector3 | null {
+  const triCount = Math.floor(part.indices.length / 3);
+  if (triCount === 0 || part.triangleFaceIds.length !== triCount) {
+    return null;
+  }
+
+  const anchor = new THREE.Vector3(anchorLocal[0], anchorLocal[1], anchorLocal[2]);
+
+  // Compute local edge tangent from the edge polyline segment closest to anchor
+  let edgeTangent: THREE.Vector3 | null = null;
+  const ePts = edge.points;
+  const eCount = Math.floor(ePts.length / 3);
+  if (eCount >= 2) {
+    let bestSegDistSq = Infinity;
+    const segVec = new THREE.Vector3();
+    const toAnchor = new THREE.Vector3();
+    const bestTan = new THREE.Vector3();
+    for (let i = 0; i < eCount - 1; i++) {
+      _edgePtA.set(ePts[i * 3], ePts[i * 3 + 1], ePts[i * 3 + 2]);
+      _edgePtB.set(ePts[(i + 1) * 3], ePts[(i + 1) * 3 + 1], ePts[(i + 1) * 3 + 2]);
+      segVec.subVectors(_edgePtB, _edgePtA);
+      const segLenSq = segVec.lengthSq();
+      if (segLenSq < 1e-10) continue;
+      toAnchor.subVectors(anchor, _edgePtA);
+      const t = THREE.MathUtils.clamp(toAnchor.dot(segVec) / segLenSq, 0, 1);
+      const px = _edgePtA.x + segVec.x * t;
+      const py = _edgePtA.y + segVec.y * t;
+      const pz = _edgePtA.z + segVec.z * t;
+      const dSq =
+        (anchor.x - px) * (anchor.x - px) +
+        (anchor.y - py) * (anchor.y - py) +
+        (anchor.z - pz) * (anchor.z - pz);
+      if (dSq < bestSegDistSq) {
+        bestSegDistSq = dSq;
+        bestTan.copy(segVec).normalize();
+      }
+    }
+    if (bestSegDistSq < Infinity && bestTan.lengthSq() > 0.5) {
+      edgeTangent = bestTan;
+    }
+  }
+
+  const pos = part.positions;
+  const nrm = part.normals;
+  const idx = part.indices;
+  const hasVertNormals = nrm.length === pos.length && nrm.length > 0;
+  const ax = anchor.x;
+  const ay = anchor.y;
+  const az = anchor.z;
+  const pad = Math.max(2.0, Math.min(25.0, edge.length * 0.25));
+
+  const closestByFace = new Map<number, { distSq: number; triIdx: number }>();
+
+  for (let t = 0; t < triCount; t++) {
+    const faceId = part.triangleFaceIds[t];
+    if (faceId < 0) continue;
+
+    const i0 = idx[t * 3] * 3;
+    const i1 = idx[t * 3 + 1] * 3;
+    const i2 = idx[t * 3 + 2] * 3;
+
+    const x0 = pos[i0];
+    const y0 = pos[i0 + 1];
+    const z0 = pos[i0 + 2];
+    const x1 = pos[i1];
+    const y1 = pos[i1 + 1];
+    const z1 = pos[i1 + 2];
+    const x2 = pos[i2];
+    const y2 = pos[i2 + 1];
+    const z2 = pos[i2 + 2];
+
+    // Fast triangle AABB reject around anchor point
+    if (
+      ax < Math.min(x0, x1, x2) - pad ||
+      ax > Math.max(x0, x1, x2) + pad ||
+      ay < Math.min(y0, y1, y2) - pad ||
+      ay > Math.max(y0, y1, y2) + pad ||
+      az < Math.min(z0, z1, z2) - pad ||
+      az > Math.max(z0, z1, z2) + pad
+    ) {
+      continue;
+    }
+
+    _triTmp.a.set(x0, y0, z0);
+    _triTmp.b.set(x1, y1, z1);
+    _triTmp.c.set(x2, y2, z2);
+    _triTmp.closestPointToPoint(anchor, _triClosest);
+    const distSq = _triClosest.distanceToSquared(anchor);
+
+    const prev = closestByFace.get(faceId);
+    if (!prev || distSq < prev.distSq) {
+      closestByFace.set(faceId, { distSq, triIdx: t });
+    }
+  }
+
+  if (closestByFace.size < 2) return null;
+
+  let minDistSq = Infinity;
+  for (const entry of closestByFace.values()) {
+    if (entry.distSq < minDistSq) minDistSq = entry.distSq;
+  }
+
+  // Only consider faces actually touching the edge near anchor (allowing chordal tessellation slack)
+  const touchThresholdSq = Math.max(0.35 * 0.35, minDistSq * 9 + 0.04);
+
+  const candidates: Array<{
+    faceId: number;
+    distSq: number;
+    normal: THREE.Vector3;
+    tangentAlign: number;
+  }> = [];
+
+  for (const [faceId, { distSq, triIdx }] of closestByFace.entries()) {
+    if (distSq > touchThresholdSq) continue;
+
+    const faceMeta =
+      part.faces[faceId]?.index === faceId
+        ? part.faces[faceId]
+        : part.faces.find((f) => f.index === faceId);
+
+    let faceNormal: THREE.Vector3 | null = null;
+    const geom = (faceMeta?.geomType ?? '').toUpperCase();
+    if (faceMeta && (geom === 'PLANE' || geom === 'PLAN')) {
+      const fn = new THREE.Vector3(faceMeta.normal[0], faceMeta.normal[1], faceMeta.normal[2]);
+      if (fn.lengthSq() > 1e-8) {
+        faceNormal = fn.normalize();
+      }
+    }
+
+    if (!faceNormal) {
+      const i0 = idx[triIdx * 3] * 3;
+      const i1 = idx[triIdx * 3 + 1] * 3;
+      const i2 = idx[triIdx * 3 + 2] * 3;
+      if (hasVertNormals) {
+        const vn = new THREE.Vector3(
+          nrm[i0] + nrm[i1] + nrm[i2],
+          nrm[i0 + 1] + nrm[i1 + 1] + nrm[i2 + 1],
+          nrm[i0 + 2] + nrm[i1 + 2] + nrm[i2 + 2]
+        );
+        if (vn.lengthSq() > 1e-8) {
+          faceNormal = vn.normalize();
+        }
+      }
+      if (!faceNormal) {
+        _edgePtA.set(pos[i1] - pos[i0], pos[i1 + 1] - pos[i0 + 1], pos[i1 + 2] - pos[i0 + 2]);
+        _edgePtB.set(pos[i2] - pos[i0], pos[i2 + 1] - pos[i0 + 1], pos[i2 + 2] - pos[i0 + 2]);
+        const gn = new THREE.Vector3().crossVectors(_edgePtA, _edgePtB);
+        if (gn.lengthSq() > 1e-10) {
+          faceNormal = gn.normalize();
+        } else if (faceMeta) {
+          const fn = new THREE.Vector3(faceMeta.normal[0], faceMeta.normal[1], faceMeta.normal[2]);
+          if (fn.lengthSq() > 1e-8) faceNormal = fn.normalize();
+        }
+      }
+    }
+
+    if (!faceNormal) continue;
+    const tangentAlign = edgeTangent ? Math.abs(faceNormal.dot(edgeTangent)) : 0;
+    candidates.push({ faceId, distSq, normal: faceNormal, tangentAlign });
+  }
+
+  if (candidates.length < 2) return null;
+
+  // Prefer faces perpendicular to the edge tangent (avoids corner end-caps stealing the bisector)
+  candidates.sort((a, b) => {
+    const alignDiff = a.tangentAlign - b.tangentAlign;
+    if (Math.abs(alignDiff) > 0.15) return alignDiff;
+    return a.distSq - b.distSq;
+  });
+
+  const bisector = candidates[0].normal.clone().add(candidates[1].normal);
+  if (bisector.lengthSq() < 1e-4) {
+    return null;
+  }
+  return bisector.normalize();
+}
 
 function formatSignedMm(val: number): string {
   const clean = Math.abs(val) < 1e-6 ? 0 : val;
@@ -201,7 +417,8 @@ function quantKey(x: number, y: number, z: number): string {
 function projectRayOntoAxis(
   ray: THREE.Ray,
   origin: THREE.Vector3,
-  axisDir: THREE.Vector3
+  axisDir: THREE.Vector3,
+  isOrtho = false
 ): number | null {
   const rd = ray.direction;
   _w0.copy(origin).sub(ray.origin);
@@ -217,8 +434,8 @@ function projectRayOntoAxis(
   const t = (b * e - d) / denom;
   const s = e + b * t;
 
-  // Reject projections behind the camera near plane
-  if (s < 0.05) {
+  // Reject projections behind the camera near plane (ortho rays span the entire frustum)
+  if (!isOrtho && s < 0.05) {
     return null;
   }
 
@@ -1540,22 +1757,29 @@ export class TransformGizmo {
         .add(record.group.position);
       this.arrowsAnchor.position.copy(this.baseAnchor);
 
-      // Compute outward pull direction from part bbox center through edge anchor
-      const { min, max } = record.part.bbox;
-      _tmpVecA
-        .set(
-          (min[0] + max[0]) * 0.5,
-          (min[1] + max[1]) * 0.5,
-          (min[2] + max[2]) * 0.5
-        )
-        .applyQuaternion(record.group.quaternion)
-        .add(record.group.position);
-
-      const outward = new THREE.Vector3().subVectors(this.baseAnchor, _tmpVecA);
-      if (outward.lengthSq() < 1e-6) {
-        outward.set(0, 0, 1);
+      // Prefer normalized bisector of adjacent face normals (n1 + n2).normalize()
+      // so internal bores, concave pockets, and fillets pull cleanly outward into open space;
+      // fall back to (edgeAnchor - partBboxCenter) when normals cancel or are unavailable.
+      let outward = computeEdgeAdjacentFaceBisector(record.part, freshEdge, anchorPt);
+      if (outward) {
+        outward.applyQuaternion(record.group.quaternion).normalize();
       } else {
-        outward.normalize();
+        const { min, max } = record.part.bbox;
+        _tmpVecA
+          .set(
+            (min[0] + max[0]) * 0.5,
+            (min[1] + max[1]) * 0.5,
+            (min[2] + max[2]) * 0.5
+          )
+          .applyQuaternion(record.group.quaternion)
+          .add(record.group.position);
+
+        outward = new THREE.Vector3().subVectors(this.baseAnchor, _tmpVecA);
+        if (outward.lengthSq() < 1e-6) {
+          outward.set(0, 0, 1);
+        } else {
+          outward.normalize();
+        }
       }
 
       this.targetPartRecord = record;
@@ -1609,12 +1833,18 @@ export class TransformGizmo {
    * Scales arrow shafts & cones cleanly in screen space so they stay crisp & easy to grab
    * regardless of zoom level. Called every frame in Viewport3D's render loop.
    */
-  public update(camera: THREE.PerspectiveCamera): void {
+  public update(camera: GizmoCamera): void {
     if (!this.root.visible) return;
 
-    const dist = camera.position.distanceTo(this.arrowsAnchor.position);
-    const vFovRad = THREE.MathUtils.degToRad(camera.fov);
-    const worldHeightAtAnchor = 2 * dist * Math.tan(vFovRad * 0.5);
+    let worldHeightAtAnchor: number;
+    if (isOrthographicCamera(camera)) {
+      worldHeightAtAnchor =
+        Math.abs(camera.top - camera.bottom) / Math.max(camera.zoom, 1e-4);
+    } else {
+      const dist = camera.position.distanceTo(this.arrowsAnchor.position);
+      const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+      worldHeightAtAnchor = 2 * dist * Math.tan(vFovRad * 0.5);
+    }
     const scale = THREE.MathUtils.clamp(worldHeightAtAnchor * 0.135, 0.15, 2500);
     this.arrowsAnchor.scale.setScalar(scale);
   }
@@ -1712,14 +1942,14 @@ export class TransformGizmo {
 
   private raycastGizmoAxis(
     ndc: THREE.Vector2,
-    camera: THREE.PerspectiveCamera
+    camera: GizmoCamera
   ): GizmoAxis | null {
     const hitMeshes = this.getActiveHitMeshes();
     if (hitMeshes.length === 0) return null;
 
     // Ensure world matrices reflect latest screen-space scaling before raycast
     this.root.updateMatrixWorld(true);
-    _raycaster.setFromCamera(ndc, camera);
+    setRaycasterFromCamera(_raycaster, ndc, camera);
     const hits = _raycaster.intersectObjects(hitMeshes, false);
     if (hits.length === 0) return null;
 
@@ -1729,7 +1959,7 @@ export class TransformGizmo {
 
   public handlePointerHover(
     ndc: THREE.Vector2,
-    camera: THREE.PerspectiveCamera
+    camera: GizmoCamera
   ): boolean {
     if (this.activeDrag) return true;
     const hitAxis = this.raycastGizmoAxis(ndc, camera);
@@ -1749,7 +1979,7 @@ export class TransformGizmo {
 
   public handlePointerDown(
     ndc: THREE.Vector2,
-    camera: THREE.PerspectiveCamera,
+    camera: GizmoCamera,
     shiftKey: boolean,
     selectionRoot: THREE.Group | null = null
   ): boolean {
@@ -1779,7 +2009,8 @@ export class TransformGizmo {
               : this.extrudeNormal.clone().normalize();
 
     const dragOrigin = this.arrowsAnchor.position.clone();
-    _raycaster.setFromCamera(ndc, camera);
+    const isOrtho = isOrthographicCamera(camera);
+    setRaycasterFromCamera(_raycaster, ndc, camera);
     const palette =
       hitAxis === 'edgeHandle'
         ? this.mode === 'chamfer'
@@ -1813,7 +2044,15 @@ export class TransformGizmo {
 
     if (this.mode === 'rotate') {
       const rotPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(axisDir, dragOrigin);
-      const camToOrigin = _tmpVecA.copy(dragOrigin).sub(camera.position).normalize();
+      const camToOrigin = isOrtho
+        ? camera.getWorldDirection(_tmpVecA).normalize()
+        : _tmpVecA.copy(dragOrigin).sub(camera.position);
+      if (!isOrtho) {
+        if (camToOrigin.lengthSq() < 1e-8) {
+          camera.getWorldDirection(camToOrigin);
+        }
+        camToOrigin.normalize();
+      }
       const viewDot = Math.abs(camToOrigin.dot(axisDir));
       const rayDot = Math.abs(_raycaster.ray.direction.dot(axisDir));
 
@@ -1883,7 +2122,7 @@ export class TransformGizmo {
       this.updateRotateSweep(0, palette.base);
       this.rotateSweep.group.visible = true;
     } else {
-      const startT = projectRayOntoAxis(_raycaster.ray, dragOrigin, axisDir) ?? 0;
+      const startT = projectRayOntoAxis(_raycaster.ray, dragOrigin, axisDir, isOrtho) ?? 0;
       dragState.dragStartT = startT;
       dragState.lastValidT = startT;
     }
@@ -1923,11 +2162,13 @@ export class TransformGizmo {
 
   public handlePointerMove(
     ndc: THREE.Vector2,
-    camera: THREE.PerspectiveCamera,
+    camera: GizmoCamera,
     shiftKey: boolean
   ): GizmoHudState | null {
     const drag = this.activeDrag;
     if (!drag) return null;
+
+    const isOrtho = isOrthographicCamera(camera);
 
     if (drag.mode === 'rotate') {
       let rawRad = drag.accumulatedRad ?? 0;
@@ -1939,7 +2180,7 @@ export class TransformGizmo {
         rawRad = projNdc / (drag.ringNdcRadius ?? 0.25);
         drag.accumulatedRad = rawRad;
       } else if (drag.rotPlane && drag.rotUAxis && drag.rotVAxis) {
-        _raycaster.setFromCamera(ndc, camera);
+        setRaycasterFromCamera(_raycaster, ndc, camera);
         if (Math.abs(_raycaster.ray.direction.dot(drag.axisDir)) >= 0.05) {
           const hit = _raycaster.ray.intersectPlane(drag.rotPlane, _hitPt);
           if (hit) {
@@ -1991,8 +2232,8 @@ export class TransformGizmo {
       return this.getHudState();
     }
 
-    _raycaster.setFromCamera(ndc, camera);
-    const t = projectRayOntoAxis(_raycaster.ray, drag.dragOrigin, drag.axisDir);
+    setRaycasterFromCamera(_raycaster, ndc, camera);
+    const t = projectRayOntoAxis(_raycaster.ray, drag.dragOrigin, drag.axisDir, isOrtho);
     if (t !== null) {
       drag.lastValidT = t;
     }
@@ -2065,6 +2306,11 @@ export class TransformGizmo {
           kind: 'rotate',
           partName: drag.partRecord.part.name,
           rotationDeg: [rx, ry, rz],
+          pivotOrigin: [
+            round2(drag.dragOrigin.x),
+            round2(drag.dragOrigin.y),
+            round2(drag.dragOrigin.z),
+          ],
         };
         // Hold preview smoothly while WASM rebuilds, then reset selectionRoot in configure()
         this.pendingRotatedPartRecord = drag.partRecord;

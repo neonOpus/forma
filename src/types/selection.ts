@@ -45,3 +45,10 @@ export type DisplayMode = 'shaded-edges' | 'shaded' | 'wireframe' | 'xray';
 export type CameraPreset = 'iso' | 'top' | 'front' | 'right' | 'fit';
 
 export type GizmoMode = 'none' | 'translate' | 'rotate' | 'extrude' | 'fillet' | 'chamfer';
+
+export type {
+  HolePreviewState,
+  HoleSnapKind,
+  HoleCoordMode,
+  HoleRefEdgeConstraint,
+} from '../viewport/holePlacement';

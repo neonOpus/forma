@@ -190,6 +190,51 @@ function fuseShapesBalanced(shapes: Shape3D[]): Shape3D {
   return layer[0];
 }
 
+function batchBooleanFuseConsuming(shapes: Shape3D[], fuzzy = 1e-3): Shape3D {
+  if (shapes.length === 0) {
+    throw new Error('Cannot fuse empty shape list');
+  }
+  if (shapes.length === 1) {
+    return shapes[0];
+  }
+
+  const oc = getOC();
+  const argsList = new oc.TopTools_ListOfShape_1();
+  const toolsList = new oc.TopTools_ListOfShape_1();
+  const progress = new oc.Message_ProgressRange_1();
+  const fuser = new oc.BRepAlgoAPI_Fuse_1();
+  try {
+    argsList.Append_1(shapes[0].wrapped);
+    for (let i = 1; i < shapes.length; i++) {
+      toolsList.Append_1(shapes[i].wrapped);
+    }
+    fuser.SetArguments(argsList);
+    fuser.SetTools(toolsList);
+    if (fuzzy > 0) {
+      fuser.SetFuzzyValue(fuzzy);
+    }
+    fuser.Build(progress);
+    if (fuser.IsDone()) {
+      const raw = fuser.Shape();
+      const casted = cast(raw) as Shape3D;
+      if (casted && !casted.isNull) {
+        for (const s of shapes) safeDelete(s);
+        return casted;
+      }
+      safeDelete(casted);
+    }
+  } catch {
+    // Fall through to balanced pairwise fusion
+  } finally {
+    safeDelete(fuser);
+    safeDelete(progress);
+    safeDelete(toolsList);
+    safeDelete(argsList);
+  }
+
+  return fuseShapesBalanced(shapes);
+}
+
 function getRawShapeBBox(shape: Shape3D): BBox3D {
   const bb = shape.boundingBox;
   try {
@@ -207,37 +252,40 @@ function getRawShapeBBox(shape: Shape3D): BBox3D {
 }
 
 function getTightShapeBBox(shape: Shape3D): BBox3D {
-  const fallback = getRawShapeBBox(shape);
+  const oc = getOC();
+  const bb = new oc.Bnd_Box_1();
+  let pMin: ReturnType<typeof bb.CornerMin> | null = null;
+  let pMax: ReturnType<typeof bb.CornerMax> | null = null;
   try {
-    const mesh = shape.mesh({ tolerance: 0.1, angularTolerance: 0.25 });
-    const verts = mesh.vertices;
-    if (verts.length < 3) return fallback;
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-    for (let i = 0; i < verts.length; i += 3) {
-      const x = verts[i];
-      const y = verts[i + 1];
-      const z = verts[i + 2];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
+    oc.BRepBndLib.AddOptimal(shape.wrapped, bb, false, false);
+    if (!bb.IsVoid()) {
+      pMin = bb.CornerMin();
+      pMax = bb.CornerMax();
+      const min: [number, number, number] = [pMin.X(), pMin.Y(), pMin.Z()];
+      const max: [number, number, number] = [pMax.X(), pMax.Y(), pMax.Z()];
+      if (
+        Number.isFinite(min[0]) &&
+        Number.isFinite(min[1]) &&
+        Number.isFinite(min[2]) &&
+        Number.isFinite(max[0]) &&
+        Number.isFinite(max[1]) &&
+        Number.isFinite(max[2])
+      ) {
+        return {
+          min,
+          max,
+          size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+        };
+      }
     }
-    if (!Number.isFinite(minX)) return fallback;
-    return {
-      min: [minX, minY, minZ],
-      max: [maxX, maxY, maxZ],
-      size: [maxX - minX, maxY - minY, maxZ - minZ],
-    };
   } catch {
-    return fallback;
+    // Fall back to shape.boundingBox below
+  } finally {
+    safeDelete(pMax);
+    safeDelete(pMin);
+    safeDelete(bb);
   }
+  return getRawShapeBBox(shape);
 }
 
 function normalizeVec3(v: [number, number, number]): [number, number, number] {
@@ -378,7 +426,7 @@ export function makeGridPattern(shape: Shape3D, opts: GridPatternOptions): Shape
     }
   }
 
-  return fuseShapesBalanced(copies);
+  return batchBooleanFuseConsuming(copies);
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,10 +1211,13 @@ function makeClosedStrokeRingDrawing(pts: [number, number][], radius: number): D
   const poly = builder.close();
   const outer = poly.offset(radius, { lineJoinType: 'round' });
 
+  let inner: Drawing | null = null;
+  let innerBb: ReturnType<Drawing['boundingBox']['delete']> | { width: number; height: number; delete?: () => void } | null = null;
+  let outerBb: { width: number; height: number; delete?: () => void } | null = null;
   try {
-    const inner = poly.offset(-radius, { lineJoinType: 'round' });
-    const innerBb = inner.boundingBox;
-    const outerBb = outer.boundingBox;
+    inner = poly.offset(-radius, { lineJoinType: 'round' });
+    innerBb = inner.boundingBox;
+    outerBb = outer.boundingBox;
     const innerValid =
       Number.isFinite(innerBb.width) &&
       Number.isFinite(innerBb.height) &&
@@ -1175,13 +1226,69 @@ function makeClosedStrokeRingDrawing(pts: [number, number][], radius: number): D
       innerBb.width < outerBb.width - 1e-4 &&
       innerBb.height < outerBb.height - 1e-4;
     if (innerValid) {
-      return outer.cut(inner);
+      const cutRes = outer.cut(inner);
+      safeDelete(outer);
+      return cutRes;
     }
   } catch {
     // Inner contour collapsed for thick stroke; solid outer polygon is watertight
+  } finally {
+    safeDelete(innerBb);
+    safeDelete(outerBb);
+    safeDelete(inner);
+    safeDelete(poly);
   }
 
   return outer;
+}
+
+const MAX_TEXT_GLYPH_CACHE = 128;
+const textGlyphSolidCache = new Map<string, Shape3D>();
+
+export function clearTextGlyphCache(): void {
+  for (const s of textGlyphSolidCache.values()) {
+    safeDelete(s);
+  }
+  textGlyphSolidCache.clear();
+}
+
+function getOrBuildCanonicalGlyphSolid(
+  ch: string,
+  glyph: StrokeGlyph,
+  innerH: number,
+  radius: number,
+  depth: number
+): Shape3D | null {
+  const key = `${ch}|${innerH.toFixed(4)}|${radius.toFixed(4)}|${depth.toFixed(4)}`;
+  const cached = textGlyphSolidCache.get(key);
+  if (cached) {
+    // Promote LRU
+    textGlyphSolidCache.delete(key);
+    textGlyphSolidCache.set(key, cached);
+    try {
+      return cached.clone();
+    } catch {
+      textGlyphSolidCache.delete(key);
+    }
+  }
+
+  const built = buildGlyphSolid(glyph, 0, innerH, radius, depth);
+  if (!built) return null;
+
+  try {
+    textGlyphSolidCache.set(key, built.clone());
+    while (textGlyphSolidCache.size > MAX_TEXT_GLYPH_CACHE) {
+      const oldestKey = textGlyphSolidCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = textGlyphSolidCache.get(oldestKey);
+      textGlyphSolidCache.delete(oldestKey);
+      safeDelete(oldest);
+    }
+  } catch {
+    // Ignore cache clone failure; still return built solid
+  }
+
+  return built;
 }
 
 function buildGlyphSolid(
@@ -1338,6 +1445,7 @@ export function makeText3D(opts: Text3DOptions): Shape3D {
   // Lay out glyphs left-to-right; track overall X extent for exact XY centering
   const chars = Array.from(rawText.toUpperCase());
   interface PlacedGlyph {
+    ch: string;
     glyph: StrokeGlyph;
     xOrigin: number;
     xMin: number;
@@ -1355,6 +1463,7 @@ export function makeText3D(opts: Text3DOptions): Shape3D {
 
     if (glyph.strokes.length > 0) {
       placed.push({
+        ch,
         glyph,
         xOrigin: cursorX + radius,
         xMin: cursorX,
@@ -1385,9 +1494,14 @@ export function makeText3D(opts: Text3DOptions): Shape3D {
     if (i > 0 && p.xMin <= placed[i - 1].xMax + 1e-3) {
       anyOverlap = true;
     }
-    const solid = buildGlyphSolid(p.glyph, p.xOrigin + shiftX, innerH, radius, depth);
-    if (solid) {
-      charSolids.push(solid.translate(0, shiftY, 0));
+    const baseSolid = getOrBuildCanonicalGlyphSolid(p.ch, p.glyph, innerH, radius, depth);
+    if (baseSolid) {
+      const tx = p.xOrigin + shiftX;
+      const placedSolid =
+        Math.abs(tx) > 1e-9 || Math.abs(shiftY) > 1e-9
+          ? baseSolid.translate(tx, shiftY, 0)
+          : baseSolid;
+      charSolids.push(placedSolid);
     }
   }
 
@@ -1406,7 +1520,7 @@ export function makeText3D(opts: Text3DOptions): Shape3D {
     }
   }
 
-  return fuseShapesBalanced(charSolids);
+  return batchBooleanFuseConsuming(charSolids);
 }
 
 // ---------------------------------------------------------------------------

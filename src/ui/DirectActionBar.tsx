@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -6,6 +6,7 @@ import {
   Check,
   Circle,
   Copy,
+  Crosshair,
   Cylinder,
   FlipHorizontal2,
   Hexagon,
@@ -15,24 +16,80 @@ import {
   Pencil,
   Radio,
   RotateCw,
+  Ruler,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
+import type { Span } from '../dsl/ast';
+import { appendPipeOperation } from '../dsl/rewriter';
 import type { GizmoMode, SelectionTarget } from '../types/selection';
+import type { TessellatedPart } from '../kernel/types';
 import {
   HOLE_STANDARDS,
   formatHolePipeCall,
   getHoleStandard,
   resolveHoleDimensions,
+  type HoleFitClass,
   type HoleStyle,
 } from '../kernel/holeStandards';
+import {
+  computeHoleFaceBasis,
+  computeThroughExitDepth,
+  extractFaceBoundaryFeatures,
+  faceUVToWorld,
+  makeRefEdgeConstraint,
+  projectPointOntoRefEdge,
+  projectWorldToFaceUV,
+  solvePointFromRefEdges,
+  type HoleCoordMode,
+  type HolePreviewState,
+  type HoleRefEdgeConstraint,
+  type HoleSnapKind,
+} from '../viewport/holePlacement';
+
+export type ForcedDirectActionName = 'fillet' | 'chamfer' | 'hole' | 'shell' | 'extrude';
+export type ForcedDirectActionProp =
+  | ForcedDirectActionName
+  | { action: ForcedDirectActionName; seq: number }
+  | null;
+
+export interface ExternalHolePointEvent {
+  point: [number, number, number];
+  snapKind: HoleSnapKind;
+  snapLabel?: string;
+  snapAnchor?: [number, number, number];
+  snapRadiusMm?: number;
+  seq: number;
+}
+
+export interface ExternalRefEdgePickEvent {
+  edgeIndex: number;
+  seq: number;
+}
 
 export interface DirectActionBarProps {
   selection: SelectionTarget | null;
   allPartNames?: string[];
+  parts?: TessellatedPart[];
+  sourceCode?: string;
   gizmoMode?: GizmoMode;
-  forcedAction?: 'fillet' | 'chamfer' | 'hole' | 'shell' | 'extrude' | null;
+  forcedAction?: ForcedDirectActionProp;
+  cancelToolSeq?: number;
+  onActiveToolChange?: (tool: string | null) => void;
+  onHolePreviewChange?: (preview: HolePreviewState | null) => void;
+  externalHolePoint?: ExternalHolePointEvent | null;
+  externalRefEdgePick?: ExternalRefEdgePickEvent | null;
+  holePickingRefEdge?: boolean;
+  onToggleHolePickingRefEdge?: (picking: boolean) => void;
+  onPreviewCode?: (nextCode: string) => void;
+  onRevertPreviewCode?: (snapshotCode: string) => void;
+  onCommitFromSnapshot?: (
+    baseCode: string,
+    nextCode: string,
+    label: string,
+    span?: Span
+  ) => void;
   onClearSelection: () => void;
   onApplyPipe: (
     callee: string,
@@ -82,6 +139,17 @@ function fmtNum(val: number): string {
   return Object.is(rounded, -0) ? '0' : String(rounded);
 }
 
+function round2(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  const r = Math.round(val * 100) / 100;
+  return Math.abs(r) < 1e-9 ? 0 : r;
+}
+
+function unwrapForcedAction(fa?: ForcedDirectActionProp): ForcedDirectActionName | null {
+  if (!fa) return null;
+  return typeof fa === 'string' ? fa : fa.action;
+}
+
 const ISO_HOLE_STANDARDS = HOLE_STANDARDS.filter((s) => s.system === 'metric_iso');
 const ANSI_HOLE_STANDARDS = HOLE_STANDARDS.filter((s) => s.system === 'ansi_unc');
 
@@ -91,6 +159,29 @@ const HOLE_STYLE_CHIPS: ReadonlyArray<{ id: HoleStyle; label: string; title: str
   { id: 'counterbore', label: 'CBore', title: 'Socket-head cap screw counterbore' },
   { id: 'countersink', label: 'CSink', title: 'Flat-head conical countersink (90° ISO / 82° ANSI)' },
 ];
+
+const HOLE_FIT_CHIPS: ReadonlyArray<{ id: HoleFitClass; label: string; title: string }> = [
+  { id: 'close', label: 'Close', title: 'Close fit clearance (ISO 273 Fine / ASME Close)' },
+  { id: 'normal', label: 'Norm', title: 'Normal fit clearance (ISO 273 Medium / ASME Normal)' },
+  { id: 'loose', label: 'Loose', title: 'Loose fit clearance (ISO 273 Coarse / ASME Free)' },
+];
+
+const HOLE_COORD_MODES: ReadonlyArray<{ id: HoleCoordMode; label: string; title: string }> = [
+  { id: 'uv', label: 'UV', title: 'Face-local (U, V) offset in mm from face center' },
+  { id: 'world', label: 'XYZ', title: 'World (X, Y, Z) coordinates projected onto face plane' },
+  { id: 'edges', label: 'Edges', title: 'Constrain perpendicular distances from up to 2 face edges' },
+];
+
+interface HolePositionState {
+  key: string;
+  point: [number, number, number];
+  offsetU: number;
+  offsetV: number;
+  snapKind: HoleSnapKind;
+  snapLabel?: string;
+  snapAnchor?: [number, number, number];
+  snapRadiusMm?: number;
+}
 
 function isPlanarFace(selection: SelectionTarget): boolean {
   if (selection.kind !== 'face') return false;
@@ -156,8 +247,20 @@ const miniInputStyle: React.CSSProperties = {
 export const DirectActionBar: React.FC<DirectActionBarProps> = ({
   selection,
   allPartNames = [],
+  parts = [],
+  sourceCode,
   gizmoMode = 'none',
   forcedAction = null,
+  cancelToolSeq = 0,
+  onActiveToolChange,
+  onHolePreviewChange,
+  externalHolePoint = null,
+  externalRefEdgePick = null,
+  holePickingRefEdge = false,
+  onToggleHolePickingRefEdge,
+  onPreviewCode,
+  onRevertPreviewCode,
+  onCommitFromSnapshot,
   onClearSelection,
   onApplyPipe,
   onInsertPrimitive,
@@ -175,6 +278,13 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
   const [livePreview, setLivePreview] = useState(false);
   const [liveApplied, setLiveApplied] = useState(false);
 
+  // Live preview snapshot & rollback refs so Back / Esc / Close / switching ops never leave duplicates
+  const preLiveCodeRef = useRef<string | null>(null);
+  const liveAppliedRef = useRef<boolean>(false);
+  const liveCalleeRef = useRef<string | null>(null);
+  const sourceCodeRef = useRef<string | undefined>(sourceCode);
+  sourceCodeRef.current = sourceCode;
+
   // Compact tool values
   const [filletRadius, setFilletRadius] = useState(1.0);
   const [variableFillet, setVariableFillet] = useState(false);
@@ -184,22 +294,37 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
   const [shellThickness, setShellThickness] = useState(2.0);
 
   const [holeStandardId, setHoleStandardId] = useState<string>('custom');
+  const [holeFitClass, setHoleFitClass] = useState<HoleFitClass>('normal');
   const [holeStyle, setHoleStyle] = useState<HoleStyle>('simple');
   const [holeDiameter, setHoleDiameter] = useState(6.0);
-  const [holeAtClick, setHoleAtClick] = useState(true);
   const [holeThrough, setHoleThrough] = useState(true);
   const [holeDepth, setHoleDepth] = useState(10.0);
+  const [holeTipAngle, setHoleTipAngle] = useState<'flat' | '118'>('flat');
   const [cbDiameter, setCbDiameter] = useState(11.0);
   const [cbDepth, setCbDepth] = useState(3.5);
   const [csDiameter, setCsDiameter] = useState(11.4);
   const [csAngle, setCsAngle] = useState(90);
 
-  const applyHoleWizardSelection = (nextStandardId: string, nextStyle: HoleStyle) => {
+  // Precision Hole Placement state (UV / World XYZ / Reference Edges)
+  const [holeCoordMode, setHoleCoordMode] = useState<HoleCoordMode>('uv');
+  const [holePosState, setHolePosState] = useState<HolePositionState | null>(null);
+  const [holeRefEdges, setHoleRefEdges] = useState<HoleRefEdgeConstraint[]>([]);
+
+  const applyHoleWizardSelection = (
+    nextStandardId: string,
+    nextStyle: HoleStyle,
+    nextFit: HoleFitClass = holeFitClass
+  ) => {
     setHoleStandardId(nextStandardId);
     setHoleStyle(nextStyle);
+    setHoleFitClass(nextFit);
     const spec = getHoleStandard(nextStandardId);
     if (spec) {
-      const resolved = resolveHoleDimensions({ standardId: spec.id, style: nextStyle });
+      const resolved = resolveHoleDimensions({
+        standardId: spec.id,
+        style: nextStyle,
+        fit: nextFit,
+      });
       setHoleDiameter(resolved.diameterMm);
       setCbDiameter(spec.counterbore.diameterMm);
       setCbDepth(spec.counterbore.depthMm);
@@ -221,13 +346,23 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
       resolveHoleDimensions({
         standardId: holeStandardId,
         style: holeStyle,
+        fit: holeFitClass,
         diameterMm: holeDiameter,
         counterboreD: cbDiameter,
         counterboreDepth: cbDepth,
         countersinkD: csDiameter,
         countersinkAngle: csAngle,
       }).summary,
-    [holeStandardId, holeStyle, holeDiameter, cbDiameter, cbDepth, csDiameter, csAngle]
+    [
+      holeStandardId,
+      holeStyle,
+      holeFitClass,
+      holeDiameter,
+      cbDiameter,
+      cbDepth,
+      csDiameter,
+      csAngle,
+    ]
   );
 
   const [booleanOp, setBooleanOp] = useState<BooleanOp>('cut');
@@ -288,12 +423,134 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
     ? `${selection.kind}:${selection.partId}:${selection.exactSelector ?? ''}:${selection.semanticSelector ?? ''}:${selection.isChain ? 'chain' : ''}:${selection.extraEdges?.length ?? 0}:${selection.extraFaces?.length ?? 0}`
     : 'none';
 
-  // Collapse back to the slim Stage-1 pill whenever user clicks a different face/edge/part
-  useEffect(() => {
+  const selectedPart = useMemo(() => {
+    if (!selection) return null;
+    return (
+      parts.find((p) => p.id === selection.partId || p.name === selection.partName) ?? null
+    );
+  }, [parts, selection]);
+
+  const holeFaceBasis = useMemo(() => {
+    if (!selection || selection.kind !== 'face' || !selection.face) return null;
+    return computeHoleFaceBasis(selection.face);
+  }, [selection]);
+
+  const holeFaceFeatures = useMemo(() => {
+    if (
+      !selectedPart ||
+      !selection ||
+      selection.kind !== 'face' ||
+      !selection.face ||
+      !holeFaceBasis
+    ) {
+      return null;
+    }
+    return extractFaceBoundaryFeatures(selectedPart, selection.face, holeFaceBasis);
+  }, [selectedPart, selection, holeFaceBasis]);
+
+  // Default hole position derived synchronously from the current selected face (zero stale-frame lag)
+  const defaultHolePos = useMemo<HolePositionState | null>(() => {
+    if (!selection || selection.kind !== 'face' || !holeFaceBasis) return null;
+    if (selection.hitPoint) {
+      const [rawU, rawV] = projectWorldToFaceUV(selection.hitPoint, holeFaceBasis);
+      const u = round2(rawU);
+      const v = round2(rawV);
+      const pt = faceUVToWorld(u, v, holeFaceBasis);
+      const atCenter = Math.hypot(u, v) < 0.05;
+      return {
+        key: selectionKey,
+        point: atCenter ? holeFaceBasis.origin : pt,
+        offsetU: atCenter ? 0 : u,
+        offsetV: atCenter ? 0 : v,
+        snapKind: atCenter ? 'face-center' : 'none',
+        snapLabel: atCenter ? 'Face Center' : undefined,
+        snapAnchor: atCenter ? holeFaceBasis.origin : undefined,
+      };
+    }
+    return {
+      key: selectionKey,
+      point: holeFaceBasis.origin,
+      offsetU: 0,
+      offsetV: 0,
+      snapKind: 'face-center',
+      snapLabel: 'Face Center',
+      snapAnchor: holeFaceBasis.origin,
+    };
+  }, [selection, holeFaceBasis, selectionKey]);
+
+  const activeHolePos: HolePositionState | null =
+    holePosState && holePosState.key === selectionKey ? holePosState : defaultHolePos;
+
+  const revertLivePreviewIfNeeded = useCallback(() => {
+    if (liveAppliedRef.current && preLiveCodeRef.current !== null) {
+      onRevertPreviewCode?.(preLiveCodeRef.current);
+    }
+    preLiveCodeRef.current = null;
+    liveAppliedRef.current = false;
+    liveCalleeRef.current = null;
     setLiveApplied(false);
     setLivePreview(false);
-    setActiveTool(forcedAction ?? null);
-    if (!selection) return;
+  }, [onRevertPreviewCode]);
+
+  const handleExitTool = useCallback(() => {
+    revertLivePreviewIfNeeded();
+    setActiveTool(null);
+    onToggleHolePickingRefEdge?.(false);
+    onHolePreviewChange?.(null);
+  }, [revertLivePreviewIfNeeded, onToggleHolePickingRefEdge, onHolePreviewChange]);
+
+  const handleCloseSelection = useCallback(() => {
+    revertLivePreviewIfNeeded();
+    setActiveTool(null);
+    onToggleHolePickingRefEdge?.(false);
+    onHolePreviewChange?.(null);
+    onClearSelection();
+  }, [revertLivePreviewIfNeeded, onToggleHolePickingRefEdge, onHolePreviewChange, onClearSelection]);
+
+  // Report Stage-2 active tool state back to App.tsx for Esc hierarchy
+  useEffect(() => {
+    onActiveToolChange?.(activeTool);
+  }, [activeTool, onActiveToolChange]);
+
+  // Clear ghost preview cleanly on unmount
+  useEffect(() => {
+    return () => {
+      onHolePreviewChange?.(null);
+      onToggleHolePickingRefEdge?.(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Respond to Esc-driven cancelToolSeq from App.tsx (exits Stage 2 back to Stage 1 cleanly)
+  const prevCancelSeqRef = useRef<number>(cancelToolSeq);
+  useEffect(() => {
+    if (cancelToolSeq !== prevCancelSeqRef.current) {
+      prevCancelSeqRef.current = cancelToolSeq;
+      if (activeTool !== null) {
+        handleExitTool();
+      }
+    }
+  }, [cancelToolSeq, activeTool, handleExitTool]);
+
+  // Collapse back to the slim Stage-1 pill whenever user clicks a different face/edge/part
+  useEffect(() => {
+    if (liveAppliedRef.current && preLiveCodeRef.current !== null) {
+      onRevertPreviewCode?.(preLiveCodeRef.current);
+    }
+    preLiveCodeRef.current = null;
+    liveAppliedRef.current = false;
+    liveCalleeRef.current = null;
+    setLiveApplied(false);
+    setLivePreview(false);
+    setHoleRefEdges([]);
+    onToggleHolePickingRefEdge?.(false);
+
+    setActiveTool(null);
+    if (!selection) {
+      setHolePosState(null);
+      onHolePreviewChange?.(null);
+      return;
+    }
 
     // Default to resilient Smart selector (exact clicked hitPoint) so editing targets the
     // exact face or edge the user clicked; semantic (top/front/vertical) stays 1-click away.
@@ -304,16 +561,257 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
     } else {
       setSelectorMode('exact');
     }
-    setHoleAtClick(Boolean(selection.hitPoint));
+    setHolePosState(defaultHolePos);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectionKey]);
 
-  // Open tool strip directly when triggered via hotkey (F, K, H, E)
+  // Open tool strip directly when triggered via hotkey (F, K, H, E) — seq-tracked so re-trigger ALWAYS works
+  // and stale forcedAction never spuriously re-opens on subsequent selection changes!
+  const forcedActionKey = !forcedAction
+    ? 'none'
+    : typeof forcedAction === 'string'
+      ? forcedAction
+      : `${forcedAction.action}:${forcedAction.seq}`;
+  const lastHandledForcedKeyRef = useRef<string>('none');
   useEffect(() => {
-    if (!forcedAction || !selection) return;
+    if (forcedActionKey === 'none') {
+      lastHandledForcedKeyRef.current = 'none';
+      return;
+    }
+    const action = unwrapForcedAction(forcedAction);
+    if (!action || !selection) return;
+    if (forcedActionKey === lastHandledForcedKeyRef.current) return;
+    lastHandledForcedKeyRef.current = forcedActionKey;
+
+    if (liveAppliedRef.current && preLiveCodeRef.current !== null) {
+      onRevertPreviewCode?.(preLiveCodeRef.current);
+    }
+    preLiveCodeRef.current = null;
+    liveAppliedRef.current = false;
+    liveCalleeRef.current = null;
     setLiveApplied(false);
-    setActiveTool(forcedAction);
-  }, [forcedAction, selection]);
+    setLivePreview(false);
+    setActiveTool(action);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [forcedActionKey, selectionKey]);
+
+  // Sync external drag/click hole placement updates from Viewport3D
+  const prevHolePointSeqRef = useRef<number>(externalHolePoint?.seq ?? -1);
+  useEffect(() => {
+    if (
+      !externalHolePoint ||
+      externalHolePoint.seq === prevHolePointSeqRef.current ||
+      activeTool !== 'hole' ||
+      !holeFaceBasis
+    ) {
+      return;
+    }
+    prevHolePointSeqRef.current = externalHolePoint.seq;
+
+    const [rawU, rawV] = projectWorldToFaceUV(externalHolePoint.point, holeFaceBasis);
+    const u = round2(rawU);
+    const v = round2(rawV);
+    const onPlane = faceUVToWorld(u, v, holeFaceBasis);
+
+    setHolePosState({
+      key: selectionKey,
+      point: onPlane,
+      offsetU: u,
+      offsetV: v,
+      snapKind: externalHolePoint.snapKind,
+      snapLabel: externalHolePoint.snapLabel,
+      snapAnchor: externalHolePoint.snapAnchor,
+      snapRadiusMm: externalHolePoint.snapRadiusMm,
+    });
+
+    // Keep any displayed reference-edge distances live while dragging in 3D
+    setHoleRefEdges((prev) =>
+      prev.length === 0
+        ? prev
+        : prev.map((edge) => ({
+            ...edge,
+            distanceMm: round2(projectPointOntoRefEdge(onPlane, edge).signedDistanceMm),
+          }))
+    );
+  }, [externalHolePoint, activeTool, holeFaceBasis, selectionKey]);
+
+  // Sync reference-edge clicks from Viewport3D into up to 2 ref edge constraints
+  const prevRefEdgeSeqRef = useRef<number>(externalRefEdgePick?.seq ?? -1);
+  useEffect(() => {
+    if (
+      !externalRefEdgePick ||
+      externalRefEdgePick.seq === prevRefEdgeSeqRef.current ||
+      activeTool !== 'hole' ||
+      !holeFaceBasis ||
+      !holeFaceFeatures
+    ) {
+      return;
+    }
+    prevRefEdgeSeqRef.current = externalRefEdgePick.seq;
+
+    const linearEdge = holeFaceFeatures.linearEdges.find(
+      (e) => e.edgeIndex === externalRefEdgePick.edgeIndex
+    );
+    if (!linearEdge) return;
+
+    const curPoint = activeHolePos?.point ?? holeFaceBasis.origin;
+    setHoleRefEdges((prev) => {
+      const existingIdx = prev.findIndex((r) => r.edgeIndex === linearEdge.edgeIndex);
+      if (existingIdx >= 0) {
+        const refreshed = makeRefEdgeConstraint(linearEdge, curPoint, prev[existingIdx].label);
+        const copy = prev.slice();
+        copy[existingIdx] = { ...refreshed, distanceMm: round2(refreshed.distanceMm) };
+        return copy;
+      }
+      const nextSlot = prev.length >= 2 ? 1 : prev.length;
+      const constraint = makeRefEdgeConstraint(
+        linearEdge,
+        curPoint,
+        `E${nextSlot + 1} (#${linearEdge.edgeIndex})`
+      );
+      const rounded = { ...constraint, distanceMm: round2(constraint.distanceMm) };
+      const next = prev.length >= 2 ? [prev[0], rounded] : [...prev, rounded];
+      if (next.length >= 2) {
+        onToggleHolePickingRefEdge?.(false);
+      }
+      return next;
+    });
+    setHoleCoordMode('edges');
+  }, [
+    externalRefEdgePick,
+    activeTool,
+    holeFaceBasis,
+    holeFaceFeatures,
+    activeHolePos,
+    onToggleHolePickingRefEdge,
+  ]);
+
+  // Helper setters for Hole UV / World XYZ / Reference Edge edits
+  const updateHoleFromUV = useCallback(
+    (nextU: number, nextV: number, forceCenter = false) => {
+      if (!holeFaceBasis) return;
+      const u = forceCenter ? 0 : round2(nextU);
+      const v = forceCenter ? 0 : round2(nextV);
+      const pt = forceCenter ? holeFaceBasis.origin : faceUVToWorld(u, v, holeFaceBasis);
+      const isCenter = Math.hypot(u, v) < 1e-4;
+      setHolePosState({
+        key: selectionKey,
+        point: pt,
+        offsetU: u,
+        offsetV: v,
+        snapKind: isCenter ? 'face-center' : 'none',
+        snapLabel: isCenter ? 'Face Center' : undefined,
+        snapAnchor: isCenter ? holeFaceBasis.origin : undefined,
+      });
+      setHoleRefEdges((prev) =>
+        prev.length === 0
+          ? prev
+          : prev.map((edge) => ({
+              ...edge,
+              distanceMm: round2(projectPointOntoRefEdge(pt, edge).signedDistanceMm),
+            }))
+      );
+    },
+    [holeFaceBasis, selectionKey]
+  );
+
+  const updateHoleFromWorldAxis = useCallback(
+    (axisIndex: 0 | 1 | 2, axisVal: number) => {
+      if (!holeFaceBasis || !Number.isFinite(axisVal)) return;
+      const cur = activeHolePos?.point ?? holeFaceBasis.origin;
+      const candidate: [number, number, number] = [cur[0], cur[1], cur[2]];
+      candidate[axisIndex] = axisVal;
+      const [rawU, rawV] = projectWorldToFaceUV(candidate, holeFaceBasis);
+      updateHoleFromUV(rawU, rawV);
+    },
+    [holeFaceBasis, activeHolePos, updateHoleFromUV]
+  );
+
+  const updateHoleRefEdgeDistance = useCallback(
+    (edgeIdxInList: number, nextDistanceMm: number) => {
+      if (!holeFaceBasis || !Number.isFinite(nextDistanceMm)) return;
+      const fallbackPt = activeHolePos?.point ?? holeFaceBasis.origin;
+      const nextRefs = holeRefEdges.map((r, i) =>
+        i === edgeIdxInList ? { ...r, distanceMm: round2(nextDistanceMm) } : r
+      );
+      const solved = solvePointFromRefEdges(nextRefs, holeFaceBasis, fallbackPt);
+      const [rawU, rawV] = projectWorldToFaceUV(solved, holeFaceBasis);
+      setHoleRefEdges(nextRefs);
+      setHolePosState({
+        key: selectionKey,
+        point: solved,
+        offsetU: round2(rawU),
+        offsetV: round2(rawV),
+        snapKind: 'none',
+      });
+    },
+    [holeFaceBasis, activeHolePos, holeRefEdges, selectionKey]
+  );
+
+  // Emit live HolePreviewState into Viewport3D whenever activeTool === 'hole' on a face
+  useEffect(() => {
+    if (
+      activeTool !== 'hole' ||
+      !selection ||
+      selection.kind !== 'face' ||
+      !selection.face ||
+      !holeFaceBasis ||
+      !activeHolePos
+    ) {
+      onHolePreviewChange?.(null);
+      return;
+    }
+
+    const previewDepth =
+      holeThrough && selectedPart
+        ? computeThroughExitDepth(activeHolePos.point, holeFaceBasis.normal, selectedPart)
+        : Math.max(0.5, holeDepth);
+
+    onHolePreviewChange?.({
+      active: true,
+      partId: selection.partId,
+      partName: selection.partName,
+      faceIndex: selection.face.index,
+      entryPoint: activeHolePos.point,
+      normal: holeFaceBasis.normal,
+      uAxis: holeFaceBasis.uAxis,
+      vAxis: holeFaceBasis.vAxis,
+      faceOrigin: holeFaceBasis.origin,
+      offsetU: activeHolePos.offsetU,
+      offsetV: activeHolePos.offsetV,
+      style: holeStyle,
+      diameterMm: holeDiameter,
+      through: holeThrough,
+      depthMm: previewDepth,
+      counterboreD: holeStyle === 'counterbore' ? cbDiameter : undefined,
+      counterboreDepth: holeStyle === 'counterbore' ? cbDepth : undefined,
+      countersinkD: holeStyle === 'countersink' ? csDiameter : undefined,
+      countersinkAngle: holeStyle === 'countersink' ? csAngle : undefined,
+      tipAngleDeg: !holeThrough && holeTipAngle === '118' ? 118 : undefined,
+      snapKind: activeHolePos.snapKind,
+      snapLabel: activeHolePos.snapLabel,
+      snapAnchor: activeHolePos.snapAnchor,
+      snapRadiusMm: activeHolePos.snapRadiusMm,
+      refEdges: holeRefEdges.length > 0 ? holeRefEdges : undefined,
+    });
+  }, [
+    activeTool,
+    selection,
+    holeFaceBasis,
+    activeHolePos,
+    selectedPart,
+    holeStyle,
+    holeDiameter,
+    holeThrough,
+    holeDepth,
+    cbDiameter,
+    cbDepth,
+    csDiameter,
+    csAngle,
+    holeTipAngle,
+    holeRefEdges,
+    onHolePreviewChange,
+  ]);
 
   const availableModes = useMemo<SelectorMode[]>(() => {
     if (!selection || selection.kind === 'part') return [];
@@ -392,23 +890,31 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
           callee: 'shell',
           pipeCall: `shell(thickness: ${fmtNum(shellThickness)}mm, open: ${activeSelector})`,
         };
-      case 'hole':
+      case 'hole': {
+        const isAtFaceCenter =
+          !activeHolePos || Math.hypot(activeHolePos.offsetU, activeHolePos.offsetV) < 1e-3;
+        let pipeCall = formatHolePipeCall({
+          standardId: holeStandardId,
+          style: holeStyle,
+          fit: holeFitClass,
+          diameterMm: holeDiameter,
+          face: activeSelector,
+          at: isAtFaceCenter ? undefined : activeHolePos.point,
+          through: holeThrough,
+          depthMm: holeDepth,
+          counterboreD: holeStyle === 'counterbore' ? cbDiameter : undefined,
+          counterboreDepth: holeStyle === 'counterbore' ? cbDepth : undefined,
+          countersinkD: holeStyle === 'countersink' ? csDiameter : undefined,
+          countersinkAngle: holeStyle === 'countersink' ? csAngle : undefined,
+        });
+        if (!holeThrough && holeTipAngle === '118' && pipeCall.endsWith(')')) {
+          pipeCall = `${pipeCall.slice(0, -1)}, tip_angle: 118)`;
+        }
         return {
           callee: 'hole',
-          pipeCall: formatHolePipeCall({
-            standardId: holeStandardId,
-            style: holeStyle,
-            diameterMm: holeDiameter,
-            face: activeSelector,
-            at: holeAtClick ? selection.hitPoint : undefined,
-            through: holeThrough,
-            depthMm: holeDepth,
-            counterboreD: holeStyle === 'counterbore' ? cbDiameter : undefined,
-            counterboreDepth: holeStyle === 'counterbore' ? cbDepth : undefined,
-            countersinkD: holeStyle === 'countersink' ? csDiameter : undefined,
-            countersinkAngle: holeStyle === 'countersink' ? csAngle : undefined,
-          }),
+          pipeCall,
         };
+      }
       case 'boolean':
         if (!booleanTarget) return null;
         return { callee: booleanOp, pipeCall: `${booleanOp}(${booleanTarget})` };
@@ -443,10 +949,12 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
     shellThickness,
     holeStandardId,
     holeStyle,
+    holeFitClass,
     holeDiameter,
-    holeAtClick,
+    activeHolePos,
     holeThrough,
     holeDepth,
+    holeTipAngle,
     cbDiameter,
     cbDepth,
     csDiameter,
@@ -464,20 +972,79 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
     gridDy,
   ]);
 
-  // Live preview upsert when enabled (keepOpen = true keeps Stage 2 slider open while scrubbing)
+  // Live preview upsert when enabled — snapshots preLiveCodeRef so switching ops or cancelling never leaks duplicates!
   useEffect(() => {
-    if (!livePreview || !selection || !currentPipe) return;
-    onApplyPipe(currentPipe.callee, currentPipe.pipeCall, selection.partName, liveApplied, true);
+    if (!livePreview) {
+      if (liveAppliedRef.current && preLiveCodeRef.current !== null) {
+        onRevertPreviewCode?.(preLiveCodeRef.current);
+        preLiveCodeRef.current = null;
+        liveAppliedRef.current = false;
+        liveCalleeRef.current = null;
+        setLiveApplied(false);
+      }
+      return;
+    }
+    if (!selection || !currentPipe) return;
+
+    if (sourceCodeRef.current !== undefined && onPreviewCode) {
+      if (preLiveCodeRef.current === null) {
+        preLiveCodeRef.current = sourceCodeRef.current;
+      }
+      const { code: previewCode } = appendPipeOperation(
+        preLiveCodeRef.current,
+        currentPipe.pipeCall,
+        selection.partName
+      );
+      onPreviewCode(previewCode);
+      liveAppliedRef.current = true;
+      liveCalleeRef.current = currentPipe.callee;
+      if (!liveApplied) setLiveApplied(true);
+      return;
+    }
+
+    const canUpsert = liveAppliedRef.current && liveCalleeRef.current === currentPipe.callee;
+    onApplyPipe(currentPipe.callee, currentPipe.pipeCall, selection.partName, canUpsert, true);
+    liveAppliedRef.current = true;
+    liveCalleeRef.current = currentPipe.callee;
     if (!liveApplied) setLiveApplied(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [livePreview, currentPipe?.pipeCall]);
 
   const handleApply = () => {
     if (!selection || !currentPipe) return;
-    onApplyPipe(currentPipe.callee, currentPipe.pipeCall, selection.partName, liveApplied, false);
+    const baseSnapshot = preLiveCodeRef.current;
+    if (baseSnapshot !== null && liveAppliedRef.current && onCommitFromSnapshot) {
+      const { code: finalCode, insertedSpan } = appendPipeOperation(
+        baseSnapshot,
+        currentPipe.pipeCall,
+        selection.partName
+      );
+      preLiveCodeRef.current = null;
+      liveAppliedRef.current = false;
+      liveCalleeRef.current = null;
+      setLivePreview(false);
+      setLiveApplied(false);
+      setActiveTool(null);
+      onToggleHolePickingRefEdge?.(false);
+      onHolePreviewChange?.(null);
+      onCommitFromSnapshot(
+        baseSnapshot,
+        finalCode,
+        `Applied |> ${currentPipe.pipeCall}`,
+        insertedSpan
+      );
+      return;
+    }
+    const wasUpsert = liveAppliedRef.current && liveCalleeRef.current === currentPipe.callee;
+    preLiveCodeRef.current = null;
+    liveAppliedRef.current = false;
+    liveCalleeRef.current = null;
     setLivePreview(false);
     setLiveApplied(false);
     setActiveTool(null);
+    onToggleHolePickingRefEdge?.(false);
+    onHolePreviewChange?.(null);
+    onApplyPipe(currentPipe.callee, currentPipe.pipeCall, selection.partName, wasUpsert, false);
   };
 
   // =========================================================================
@@ -862,27 +1429,242 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
   }
 
   // =========================================================================
-  // STAGE 2: Compact Single-Row Inline Parameter Strip (Only After Choosing Tool!)
+  // STAGE 2: Compact Inline Parameter Strip (Only After Choosing Tool!)
   // =========================================================================
-    return (
-      <div className="forma-action-bar-wrap" style={wrapStyle}>
+  const showHolePrecisionRow =
+    activeTool === 'hole' && selection.kind === 'face' && Boolean(holeFaceBasis && activeHolePos);
+
+  return (
+    <div
+      className="forma-action-bar-wrap"
+      style={{
+        ...wrapStyle,
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 5,
+      }}
+    >
+      {/* Row 2 (above main bar): Hole Precision Positioning Strip (UV / XYZ / Ref Edges + Snap Status) */}
+      {showHolePrecisionRow && activeHolePos && (
         <div
           style={{
             ...pillStyle,
-            borderColor: 'rgba(79, 142, 247, 0.42)',
-            padding: '4px 8px',
+            borderColor: holePickingRefEdge
+              ? 'rgba(245, 158, 11, 0.55)'
+              : 'rgba(56, 189, 248, 0.36)',
+            padding: '3px 8px',
             gap: 5,
           }}
         >
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+            {HOLE_COORD_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className={`forma-btn forma-btn--xs ${holeCoordMode === m.id ? 'forma-btn--active' : 'forma-btn--ghost'}`}
+                style={{ borderRadius: 999, padding: '2px 7px', fontSize: 10 }}
+                onClick={() => {
+                  setHoleCoordMode(m.id);
+                  if (m.id !== 'edges' && holePickingRefEdge) {
+                    onToggleHolePickingRefEdge?.(false);
+                  }
+                }}
+                title={m.title}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          <div style={dividerStyle} />
+
+          {holeCoordMode === 'uv' && (
+            <>
+              <span style={{ fontSize: 10.5, color: '#38bdf8', fontFamily: 'JetBrains Mono, monospace' }}>U</span>
+              <input
+                type="number"
+                step={0.5}
+                value={activeHolePos.offsetU}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v)) updateHoleFromUV(v, activeHolePos.offsetV);
+                }}
+                style={{ ...miniInputStyle, width: 52 }}
+                title="Face-local U offset from face centroid (mm)"
+              />
+              <span style={{ fontSize: 10.5, color: '#34d399', fontFamily: 'JetBrains Mono, monospace' }}>V</span>
+              <input
+                type="number"
+                step={0.5}
+                value={activeHolePos.offsetV}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v)) updateHoleFromUV(activeHolePos.offsetU, v);
+                }}
+                style={{ ...miniInputStyle, width: 52 }}
+                title="Face-local V offset from face centroid (mm)"
+              />
+              <span style={{ fontSize: 10, color: '#64748b' }}>mm</span>
+              <button
+                type="button"
+                className={`forma-btn forma-btn--xs ${
+                  Math.hypot(activeHolePos.offsetU, activeHolePos.offsetV) < 1e-3
+                    ? 'forma-btn--active'
+                    : 'forma-btn--ghost'
+                }`}
+                style={{ borderRadius: 999, padding: '2px 7px', fontSize: 10 }}
+                onClick={() => updateHoleFromUV(0, 0, true)}
+                title="Reset hole center to face centroid (0, 0)"
+              >
+                <Crosshair size={10} />
+                <span>Center</span>
+              </button>
+            </>
+          )}
+
+          {holeCoordMode === 'world' && (
+            <>
+              {(['X', 'Y', 'Z'] as const).map((axisLabel, axisIdx) => (
+                <React.Fragment key={axisLabel}>
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      color: axisIdx === 0 ? '#f87171' : axisIdx === 1 ? '#4ade80' : '#60a5fa',
+                      fontFamily: 'JetBrains Mono, monospace',
+                    }}
+                  >
+                    {axisLabel}
+                  </span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={round2(activeHolePos.point[axisIdx])}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (Number.isFinite(v)) {
+                        updateHoleFromWorldAxis(axisIdx as 0 | 1 | 2, v);
+                      }
+                    }}
+                    style={{ ...miniInputStyle, width: 50 }}
+                    title={`World ${axisLabel} coordinate projected onto face plane (mm)`}
+                  />
+                </React.Fragment>
+              ))}
+              <span style={{ fontSize: 10, color: '#64748b' }}>mm</span>
+            </>
+          )}
+
+          {holeCoordMode === 'edges' && (
+            <>
+              <button
+                type="button"
+                className={`forma-btn forma-btn--xs ${holePickingRefEdge ? 'forma-btn--primary' : 'forma-btn--ghost'}`}
+                style={{ borderRadius: 999, padding: '2px 8px', fontSize: 10 }}
+                onClick={() => onToggleHolePickingRefEdge?.(!holePickingRefEdge)}
+                title={
+                  holePickingRefEdge
+                    ? 'Click a straight edge on this face in 3D (click again to cancel)'
+                    : 'Pick up to 2 reference edges on this face in 3D'
+                }
+              >
+                <Ruler size={10} />
+                <span>{holePickingRefEdge ? 'Picking Edge…' : '+ Ref Edge'}</span>
+              </button>
+
+              {holeRefEdges.length === 0 ? (
+                <span style={{ fontSize: 10, color: '#94a3b8' }}>
+                  Click up to 2 face edges in 3D
+                </span>
+              ) : (
+                <>
+                  {holeRefEdges.map((edge, idx) => (
+                    <React.Fragment key={edge.edgeIndex}>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          color: '#fcd34d',
+                          fontFamily: 'JetBrains Mono, monospace',
+                        }}
+                        title={edge.label}
+                      >
+                        d{idx + 1}
+                      </span>
+                      <input
+                        type="number"
+                        step={0.5}
+                        value={round2(edge.distanceMm)}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v)) updateHoleRefEdgeDistance(idx, v);
+                        }}
+                        style={{ ...miniInputStyle, width: 48 }}
+                        title={`Perpendicular distance from ${edge.label} (mm)`}
+                      />
+                    </React.Fragment>
+                  ))}
+                  <span style={{ fontSize: 10, color: '#64748b' }}>mm</span>
+                  <button
+                    type="button"
+                    className="forma-btn forma-btn--ghost forma-btn--xs"
+                    style={{ borderRadius: 999, padding: '2px 6px', fontSize: 10 }}
+                    onClick={() => {
+                      setHoleRefEdges([]);
+                      onToggleHolePickingRefEdge?.(false);
+                    }}
+                    title="Clear all reference edges"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </>
+          )}
+
+          <div style={dividerStyle} />
+
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '2px 6px',
+              borderRadius: 999,
+              background:
+                activeHolePos.snapKind === 'concentric'
+                  ? 'rgba(16, 185, 129, 0.16)'
+                  : activeHolePos.snapKind === 'face-center'
+                    ? 'rgba(56, 189, 248, 0.14)'
+                    : 'rgba(255, 255, 255, 0.05)',
+              color:
+                activeHolePos.snapKind === 'concentric'
+                  ? '#6ee7b7'
+                  : activeHolePos.snapKind === 'face-center'
+                    ? '#7dd3fc'
+                    : '#94a3b8',
+              fontFamily: 'JetBrains Mono, monospace',
+              fontSize: 10,
+            }}
+            title="Drag the 3D hole ghost directly on the face (Shift for 0.1mm fine snap)"
+          >
+            {activeHolePos.snapLabel || 'Drag on face'}
+          </span>
+        </div>
+      )}
+
+      <div
+        style={{
+          ...pillStyle,
+          borderColor: 'rgba(79, 142, 247, 0.42)',
+          padding: '4px 8px',
+          gap: 5,
+        }}
+      >
         <button
           type="button"
           className="forma-btn forma-btn--ghost forma-btn--xs"
           style={{ borderRadius: 999, padding: '2px 5px' }}
-          onClick={() => {
-            setLivePreview(false);
-            setActiveTool(null);
-          }}
-          title="Back to tool strip"
+          onClick={handleExitTool}
+          title="Back to tool strip (Esc)"
         >
           <ArrowLeft size={12} />
         </button>
@@ -1063,13 +1845,13 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
           </>
         )}
 
-        {/* HOLE WIZARD (ISO Metric / ANSI UNC + Clear / Tap / CBore / CSink) */}
+        {/* HOLE WIZARD (ISO Metric / ANSI UNC + Fit Class + Clear / Tap / CBore / CSink + Drill Tip) */}
         {activeTool === 'hole' && (
           <>
             <select
               aria-label="Fastener standard"
               value={holeStandardId}
-              onChange={(e) => applyHoleWizardSelection(e.target.value, holeStyle)}
+              onChange={(e) => applyHoleWizardSelection(e.target.value, holeStyle, holeFitClass)}
               title={holeWizardSummary}
               style={{
                 ...miniInputStyle,
@@ -1096,6 +1878,27 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
               </optgroup>
             </select>
 
+            {holeStandardId !== 'custom' && holeStyle !== 'tapped' && (
+              <div
+                role="group"
+                aria-label="Clearance fit class"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+              >
+                {HOLE_FIT_CHIPS.map((fc) => (
+                  <button
+                    key={fc.id}
+                    type="button"
+                    className={`forma-btn forma-btn--xs ${holeFitClass === fc.id ? 'forma-btn--active' : 'forma-btn--ghost'}`}
+                    style={{ borderRadius: 999, padding: '2px 5px', fontSize: 10 }}
+                    onClick={() => applyHoleWizardSelection(holeStandardId, holeStyle, fc.id)}
+                    title={fc.title}
+                  >
+                    {fc.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
               {HOLE_STYLE_CHIPS.map((chip) => (
                 <button
@@ -1103,7 +1906,7 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
                   type="button"
                   className={`forma-btn forma-btn--xs ${holeStyle === chip.id ? 'forma-btn--active' : 'forma-btn--ghost'}`}
                   style={{ borderRadius: 999, padding: '2px 6px', fontSize: 10.5 }}
-                  onClick={() => applyHoleWizardSelection(holeStandardId, chip.id)}
+                  onClick={() => applyHoleWizardSelection(holeStandardId, chip.id, holeFitClass)}
                   title={chip.title}
                 >
                   {chip.label}
@@ -1200,17 +2003,6 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
               </>
             )}
 
-            {selection.hitPoint && (
-              <button
-                type="button"
-                className={`forma-btn forma-btn--xs ${holeAtClick ? 'forma-btn--active' : 'forma-btn--ghost'}`}
-                style={{ borderRadius: 999 }}
-                onClick={() => setHoleAtClick((v) => !v)}
-                title="Place at clicked point vs face center"
-              >
-                {holeAtClick ? 'At Click' : 'Center'}
-              </button>
-            )}
             <button
               type="button"
               className={`forma-btn forma-btn--xs ${holeThrough ? 'forma-btn--active' : 'forma-btn--ghost'}`}
@@ -1220,15 +2012,26 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
               {holeThrough ? 'Thru' : 'Blind'}
             </button>
             {!holeThrough && (
-              <input
-                type="number"
-                step={0.5}
-                min={0.5}
-                value={holeDepth}
-                onChange={(e) => setHoleDepth(Math.max(0.5, parseFloat(e.target.value) || 5))}
-                style={{ ...miniInputStyle, width: 42 }}
-                title="Blind depth (mm)"
-              />
+              <>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.5}
+                  value={holeDepth}
+                  onChange={(e) => setHoleDepth(Math.max(0.5, parseFloat(e.target.value) || 5))}
+                  style={{ ...miniInputStyle, width: 42 }}
+                  title="Blind depth (mm)"
+                />
+                <button
+                  type="button"
+                  className={`forma-btn forma-btn--xs ${holeTipAngle === '118' ? 'forma-btn--active' : 'forma-btn--ghost'}`}
+                  style={{ borderRadius: 999, padding: '2px 6px', fontSize: 10 }}
+                  onClick={() => setHoleTipAngle((t) => (t === 'flat' ? '118' : 'flat'))}
+                  title="Toggle Flat bottom vs standard 118° twist-drill conical tip"
+                >
+                  {holeTipAngle === '118' ? '118°' : 'Flat'}
+                </button>
+              </>
             )}
           </>
         )}
@@ -1516,7 +2319,7 @@ export const DirectActionBar: React.FC<DirectActionBarProps> = ({
           type="button"
           className="forma-btn forma-btn--ghost forma-btn--xs"
           style={{ borderRadius: 999, padding: '2px 5px' }}
-          onClick={onClearSelection}
+          onClick={handleCloseSelection}
           title="Close (Esc)"
         >
           <X size={13} />

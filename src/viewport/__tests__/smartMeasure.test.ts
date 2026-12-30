@@ -25,6 +25,7 @@ import {
   type PartRenderRecord,
 } from '../sceneUtils';
 import { MeasureToolVisual } from '../MeasureTool';
+import { TransformGizmo } from '../TransformGizmo';
 import { formatViewCubeLabel } from '../ViewCube';
 
 // ---------------------------------------------------------------------------
@@ -679,6 +680,103 @@ describe('Smart Measure 2.0 — Pairwise Entity Relations', () => {
     expect(pair.minDistanceMm).toBeCloseTo(40.0, 3);
   });
 
+  it('computes positive internal annular clearance for eccentric nested bore/shaft cylinders', () => {
+    const outerBore = makeCylinderPart({
+      id: 'outer_bore',
+      name: 'housing',
+      center: [0, 0, 10],
+      axis: [0, 0, 1],
+      radius: 20.0,
+      height: 20,
+      inwardNormals: true,
+    });
+    const innerPin = makeCylinderPart({
+      id: 'inner_pin',
+      name: 'shaft',
+      center: [3, 0, 10],
+      axis: [0, 0, 1],
+      radius: 8.0,
+      height: 20,
+      inwardNormals: false,
+    });
+
+    const pair = measureEntityPair(
+      makeFaceTarget(outerBore.part, outerBore.face),
+      makeFaceTarget(innerPin.part, innerPin.face),
+      [outerBore.part, innerPin.part]
+    );
+
+    expect(pair.relation).toBe('parallel-cylinders');
+    expect(pair.isParallel).toBe(true);
+    expect(pair.isCoaxial).toBe(false);
+    expect(pair.axisSpacingMm).toBeCloseTo(3.0, 3);
+    // True minimum internal annular gap = 20 - 8 - 3 = 9.0 mm (NOT negative 3 - 20 - 8 = -25 mm!)
+    expect(pair.radialClearanceMm).toBeCloseTo(9.0, 3);
+    expect(pair.minDistanceMm).toBeCloseTo(9.0, 3);
+    expect(pair.headline).toContain('9.00 mm');
+  });
+
+  it('measures perpendicular cylinder-to-plane axial depth, end clearance, and diameter/radius cleanly', () => {
+    // Blind bore from Z=5 to Z=20 (center Z=12.5, height=15, R=6 -> Ø12)
+    const bore = makeCylinderPart({
+      id: 'blind_bore',
+      name: 'block',
+      center: [0, 0, 12.5],
+      axis: [0, 0, 1],
+      radius: 6.0,
+      height: 15,
+      inwardNormals: true,
+    });
+    const topPlane = makePlanarRectPart({
+      id: 'top_face',
+      name: 'block',
+      origin: [0, 0, 20],
+      uAxis: [1, 0, 0],
+      vAxis: [0, 1, 0],
+      normal: [0, 0, 1],
+      width: 40,
+      height: 40,
+      semantic: 'top',
+    });
+    const botPlane = makePlanarRectPart({
+      id: 'bot_face',
+      name: 'block',
+      origin: [0, 0, 0],
+      uAxis: [1, 0, 0],
+      vAxis: [0, 1, 0],
+      normal: [0, 0, -1],
+      width: 40,
+      height: 40,
+      semantic: 'bottom',
+    });
+
+    // Against flush top face (Z=20): min axial dist = 0, axial depth = 15mm, Ø12 / R6
+    const flushPair = measureEntityPair(
+      makeFaceTarget(bore.part, bore.face),
+      makeFaceTarget(topPlane.part, topPlane.face),
+      [bore.part, topPlane.part]
+    );
+    expect(flushPair.relation).toBe('cylinder-to-plane');
+    expect(flushPair.angleDeg).toBe(90);
+    expect(flushPair.minDistanceMm).toBeCloseTo(0, 3);
+    expect(flushPair.axialDepthMm).toBeCloseTo(15.0, 3);
+    expect(flushPair.headline).toContain('Axial Depth 15.00 mm');
+    expect(flushPair.headline).toContain('Ø 12.00 mm');
+    expect(flushPair.headline).toContain('R 6.00 mm');
+
+    // Against bottom face (Z=0): min axial clearance = 5mm (from Z=5 to Z=0), far end depth = 20mm
+    const gapPair = measureEntityPair(
+      makeFaceTarget(bore.part, bore.face),
+      makeFaceTarget(botPlane.part, botPlane.face),
+      [bore.part, botPlane.part]
+    );
+    expect(gapPair.relation).toBe('cylinder-to-plane');
+    expect(gapPair.minDistanceMm).toBeCloseTo(5.0, 3);
+    expect(gapPair.axialDepthMm).toBeCloseTo(20.0, 3);
+    expect(gapPair.headline).toContain('Axial Dist 5.00 mm');
+    expect(gapPair.headline).toContain('Depth 20.00 mm');
+  });
+
   it('computes exact edge-to-edge minimum distance and signed ΔX/ΔY/ΔZ deltas', () => {
     const edgeA: EdgeMeta = {
       index: 0,
@@ -893,5 +991,126 @@ describe('Projection Math, ViewCube Directions & GPU Hidden Part Raycasting', ()
     visual.clear();
     expect(visual.root.visible).toBe(false);
     expect(() => visual.dispose()).not.toThrow();
+  });
+
+  it('TransformGizmo works under OrthographicCamera (including behind camera.position), exposes pivotOrigin on rotate, and uses adjacent face normal bisector for fillet handles', () => {
+    // Construct a 2-face L-corner mesh with face 0 (normal +Z at z=10) and face 1 (normal +X at x=10)
+    // meeting along edge (10, -10..10, 10), while part bbox center is far offset at (-50, 0, -50).
+    const positions = new Float32Array([
+      // Face 0 (top, normal +Z): x in [0, 10], y in [-10, 10], z = 10
+      0, -10, 10, 10, -10, 10, 10, 10, 10, 0, 10, 10,
+      // Face 1 (right, normal +X): x = 10, y in [-10, 10], z in [0, 10]
+      10, -10, 0, 10, 10, 0, 10, 10, 10, 10, -10, 10,
+    ]);
+    const normals = new Float32Array([
+      0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1,
+      1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0,
+    ]);
+    const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+    const triangleFaceIds = new Int32Array([0, 0, 1, 1]);
+    const edge: EdgeMeta = {
+      index: 0,
+      points: [10, -10, 10, 10, 10, 10],
+      midpoint: [10, 0, 10],
+      length: 20,
+      geomType: 'LINE',
+      edgeKind: 'sharp',
+    };
+    const part: TessellatedPart = {
+      id: 'p_corner',
+      name: 'bracket',
+      color: '#64748b',
+      opacity: 1,
+      positions,
+      normals,
+      indices,
+      triangleFaceIds,
+      faces: [
+        { index: 0, triStart: 0, triCount: 2, normal: [0, 0, 1], centroid: [5, 0, 10], geomType: 'PLANE', semantic: 'top' },
+        { index: 1, triStart: 2, triCount: 2, normal: [1, 0, 0], centroid: [10, 0, 5], geomType: 'PLANE', semantic: 'right' },
+      ],
+      edges: [edge],
+      bbox: { min: [-100, -10, -100], max: [10, 10, 10], size: [110, 20, 110] },
+      volumeMm3: 1000,
+      surfaceAreaMm2: 400,
+    };
+
+    const group = new THREE.Group();
+    const mesh = new THREE.Mesh(
+      buildPartMeshGeometry(part),
+      createPartMaterial(part, 'shaded-edges', [])
+    );
+    group.add(mesh);
+    group.updateMatrixWorld(true);
+    const record: PartRenderRecord = { part, group, mesh, edges: null };
+
+    const gizmo = new TransformGizmo();
+
+    // 1. Fillet handle pull direction = normalize((0,0,1) + (1,0,0)) = (0.7071, 0, 0.7071)
+    gizmo.configure({
+      mode: 'fillet',
+      selection: makeEdgeTarget('bracket', edge, [10, 0, 10]),
+      partRecords: [record],
+    });
+    const edgePullDir = (gizmo as unknown as { edgePullDir: THREE.Vector3 }).edgePullDir;
+    expect(edgePullDir.x).toBeCloseTo(Math.SQRT1_2, 4);
+    expect(edgePullDir.y).toBeCloseTo(0, 4);
+    expect(edgePullDir.z).toBeCloseTo(Math.SQRT1_2, 4);
+
+    // 2. Orthographic camera raycast & rotate commit exposes pivotOrigin = part bbox center (-45, 0, -45)
+    gizmo.configure({
+      mode: 'rotate',
+      selection: { kind: 'part', partId: part.id, partName: part.name, suggestedSelector: part.name },
+      partRecords: [record],
+    });
+
+    // Place orthographic camera at Z=-65 looking along -Z so gizmo at Z=-45 is 20mm BEHIND camera.position
+    // (still inside near=-5000..far=5000 frustum — would completely fail without the ortho near-plane ray shift!)
+    const ortho = new THREE.OrthographicCamera(-120, 120, 120, -120, -5000, 5000);
+    ortho.up.set(0, 1, 0);
+    ortho.position.set(-45, 0, -65);
+    ortho.lookAt(-45, 0, -165); // looking along -Z
+    ortho.updateProjectionMatrix();
+    ortho.updateMatrixWorld(true);
+    gizmo.update(ortho);
+    gizmo.root.updateMatrixWorld(true);
+
+    // Pick a point cleanly on the Z rotate ring at 45° (away from X/Y ring intersections) and drag +90° to 135°
+    const anchor = (gizmo as unknown as { arrowsAnchor: THREE.Group }).arrowsAnchor;
+    const ringR = 0.85 * anchor.scale.x;
+    const c45 = Math.SQRT1_2 * ringR;
+    const pStart = new THREE.Vector3(-45 + c45, c45, -45).project(ortho);
+    const pEnd = new THREE.Vector3(-45 - c45, c45, -45).project(ortho); // +90° CCW around +Z
+
+    const grabbed = gizmo.handlePointerDown(new THREE.Vector2(pStart.x, pStart.y), ortho, false, null);
+    expect(grabbed).toBe(true);
+    const hud = gizmo.handlePointerMove(new THREE.Vector2(pEnd.x, pEnd.y), ortho, false);
+    expect(hud?.axis).toBe('z');
+    expect(hud?.deltaDeg).toBeCloseTo(90, 0);
+    const { commit } = gizmo.handlePointerUp();
+    expect(commit?.kind).toBe('rotate');
+    expect(commit?.rotationDeg).toEqual([0, 0, 90]);
+    expect(commit?.pivotOrigin).toEqual([-45, 0, -45]);
+
+    // 3. Orthographic translate drag when gizmo sits behind camera.position also works cleanly
+    gizmo.configure({
+      mode: 'translate',
+      selection: { kind: 'part', partId: part.id, partName: part.name, suggestedSelector: part.name },
+      partRecords: [record],
+    });
+    gizmo.update(ortho);
+    gizmo.root.updateMatrixWorld(true);
+
+    const arrowTipX = new THREE.Vector3(-45 + anchor.scale.x * 0.65, 0, -45).project(ortho);
+    const arrowDragX = new THREE.Vector3(-45 + anchor.scale.x * 0.65 + 25, 0, -45).project(ortho);
+    expect(gizmo.handlePointerDown(new THREE.Vector2(arrowTipX.x, arrowTipX.y), ortho, false, null)).toBe(true);
+    const moveHud = gizmo.handlePointerMove(new THREE.Vector2(arrowDragX.x, arrowDragX.y), ortho, false);
+    expect(moveHud?.axis).toBe('x');
+    expect(moveHud?.deltaMm).toBeCloseTo(25, 0);
+    const { commit: moveCommit } = gizmo.handlePointerUp();
+    expect(moveCommit?.kind).toBe('translate');
+    expect(moveCommit?.delta?.[0]).toBeCloseTo(25, 0);
+
+    gizmo.dispose();
   });
 });

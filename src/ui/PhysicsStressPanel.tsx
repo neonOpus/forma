@@ -110,7 +110,9 @@ export interface PhysicsStressPanelProps {
   meshQuality?: FemMeshQualityMetrics | null;
   brepMeshAudit?: BRepMeshAudit | null;
   convergenceResult?: FemConvergenceResult | null;
-  onRunConvergence?: () => void;
+  convergenceRunning?: boolean;
+  onRunConvergence?: () => void | Promise<void>;
+  onRunConvergenceStudy?: () => void | Promise<void>;
 }
 
 const MONO_FONT = 'JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -722,7 +724,9 @@ export const PhysicsStressPanel: React.FC<PhysicsStressPanelProps> = ({
   meshQuality = null,
   brepMeshAudit = null,
   convergenceResult = null,
+  convergenceRunning = false,
   onRunConvergence,
+  onRunConvergenceStudy,
 }) => {
   const material = MATERIALS[materialId] ?? MATERIALS.pla;
   const mechProps = MATERIAL_MECHANICAL_PROPS[materialId] ?? MATERIAL_MECHANICAL_PROPS.pla;
@@ -772,19 +776,22 @@ export const PhysicsStressPanel: React.FC<PhysicsStressPanelProps> = ({
   const yieldMarkerPct = Math.max(0, Math.min(100, (yieldMPa / maxScaleMPa) * 100));
   const yieldWithinScale = yieldMPa <= maxScaleMPa * 1.001;
 
-  // v1.1 Studio capability detection (keeps full backward-compatibility for legacy callers)
-  const isMultiFixMode = onChangeFixedFaces !== undefined;
-  const isMultiLoadMode = femLoads !== undefined && onChangeFemLoads !== undefined;
+  // v1.1 Studio capability detection (gated on voxel-fem so Fast Beam controls remain accessible!)
+  const triggerConvergence = onRunConvergenceStudy ?? onRunConvergence;
+  const isMultiFixMode = solverMode === 'voxel-fem' && onChangeFixedFaces !== undefined;
+  const isMultiLoadMode =
+    solverMode === 'voxel-fem' && femLoads !== undefined && onChangeFemLoads !== undefined;
   const showPresetsBar = isMultiLoadMode && isMultiFixMode;
   const showMeshingCard = Boolean(
-    meshDensity !== undefined ||
-      onChangeMeshDensity ||
-      onToggleConformingMesh ||
-      onToggleShowFeaMesh ||
-      meshQuality ||
-      brepMeshAudit ||
-      convergenceResult ||
-      onRunConvergence
+    solverMode === 'voxel-fem' &&
+      (meshDensity !== undefined ||
+        onChangeMeshDensity ||
+        onToggleConformingMesh ||
+        onToggleShowFeaMesh ||
+        meshQuality ||
+        brepMeshAudit ||
+        convergenceResult ||
+        triggerConvergence)
   );
 
   const activeFixedFaces: FemFaceId[] =
@@ -2582,13 +2589,14 @@ export const PhysicsStressPanel: React.FC<PhysicsStressPanelProps> = ({
             )}
 
             {/* 1-Click Convergence Check Button + Compact Result Badge */}
-            {(onRunConvergence || convergenceResult) && (
+            {(triggerConvergence || convergenceResult) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                {onRunConvergence && (
+                {triggerConvergence && (
                   <button
                     type="button"
-                    onClick={onRunConvergence}
-                    title="Run Coarse → Medium → Fine mesh independence check"
+                    disabled={convergenceRunning}
+                    onClick={() => void triggerConvergence()}
+                    title="Run Coarse → Medium → Fine mesh independence check off the main thread"
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -2603,12 +2611,13 @@ export const PhysicsStressPanel: React.FC<PhysicsStressPanelProps> = ({
                       color: '#c7d2fe',
                       fontSize: 10.5,
                       fontWeight: 600,
-                      cursor: 'pointer',
+                      cursor: convergenceRunning ? 'wait' : 'pointer',
+                      opacity: convergenceRunning ? 0.72 : 1,
                     }}
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                       <Activity size={11} color="#818cf8" />
-                      <span>Convergence Check</span>
+                      <span>{convergenceRunning ? 'Running Convergence…' : 'Convergence Check'}</span>
                     </span>
                     <span
                       style={{
@@ -3342,10 +3351,18 @@ export const PhysicsStressPanel: React.FC<PhysicsStressPanelProps> = ({
                   fontSize: 9.5,
                 }}
               >
-                <span style={{ color: '#fca5a5' }}>&lt;0.8mm</span>
-                <span style={{ color: '#fcd34d' }}>1.2mm</span>
-                <span style={{ color: '#6ee7b7' }}>2.4mm</span>
-                <span style={{ color: '#93c5fd' }}>&gt;3.5mm</span>
+                <span style={{ color: '#fca5a5' }}>
+                  &lt;{(wallThicknessReport.minSafeWallMm * 0.67).toFixed(1)}mm
+                </span>
+                <span style={{ color: '#fcd34d' }}>
+                  {wallThicknessReport.minSafeWallMm.toFixed(1)}mm
+                </span>
+                <span style={{ color: '#6ee7b7' }}>
+                  {(wallThicknessReport.minSafeWallMm * 1.5).toFixed(1)}mm
+                </span>
+                <span style={{ color: '#93c5fd' }}>
+                  &gt;{(wallThicknessReport.minSafeWallMm * 2.0).toFixed(1)}mm
+                </span>
               </div>
             </div>
           </>
